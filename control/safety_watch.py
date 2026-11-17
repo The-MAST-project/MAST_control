@@ -192,7 +192,7 @@ class Watch:
         if self._was_warming and not warming and not said:
             # One line for the end of the warm-up instead of one per window that filled during it --
             # unless a change of state was just reported, which says as much.
-            listing = "".join(f"\n  - {r}" for r in reasons)
+            listing = f": {'; '.join(reasons)}" if reasons else ""
             logger.log(
                 20 if verdict.is_safe else 30,
                 f"safety: warm-up over, the windows are full; {'SAFE' if verdict.is_safe else 'NOT SAFE'}{listing}",
@@ -206,7 +206,7 @@ class Watch:
         """Log what changed; True if a line was written."""
         said = True
         note = " [warming up: windows are still filling]" if warming else ""
-        listing = "".join(f"\n  - {r}" for r in reasons)
+        listing = f": {'; '.join(reasons)}" if reasons else ""
         assert self.summary is not None
 
         if self.state is None:
