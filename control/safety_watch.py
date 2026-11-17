@@ -144,6 +144,7 @@ class Watch:
         self.state: bool | None = None
         self.since: datetime.datetime | None = None
         self.blockers: frozenset[str] = frozenset()
+        self._sensors: dict[str, tuple[bool, datetime.datetime]] = {}  # sensor -> (stable, since when)
         self.summary: NightSummary | None = None
         self._last_check: datetime.datetime | None = None
         self._latest: tuple[dict[str, dict] | None, list[str]] = (None, [])
@@ -189,6 +190,7 @@ class Watch:
         self._last_check = now
 
         said = self._log_change(now, verdict.is_safe, reasons, blockers, warming)
+        self._log_sensors(now, warming)
         if self._was_warming and not warming and not said:
             # One line for the end of the warm-up instead of one per window that filled during it --
             # unless a change of state was just reported, which says as much.
@@ -240,6 +242,32 @@ class Watch:
         self.state = is_safe
         self.blockers = blockers
         return said
+
+    def _log_sensors(self, now: datetime.datetime, warming: bool) -> None:
+        """One line each time an enabled sensor goes from stable to not stable, or back.
+
+        A sensor is stable when it says nothing against safety: its window is full, gap-free and
+        within limits. The first sight of a sensor is not a change -- the first-check line, or the
+        end of the warm-up, already lists the reasons.
+        """
+        note = " [warming up]" if warming else ""
+        current = [m for m in self.monitor.safety.stabilization(now) if m.enabled]
+        for m in current:
+            before = self._sensors.get(m.name)
+            if before is None:
+                self._sensors[m.name] = (m.safe, now)
+            elif before[0] != m.safe:
+                held = _span((now - before[1]).total_seconds())
+                if m.safe:
+                    logger.info(f"safety: {m.name} is stable (was not stable for {held}){note}")
+                else:
+                    logger.warning(
+                        f"safety: {m.name} is NOT stable (was stable for {held}){note}: {'; '.join(m.reasons or [])}"
+                    )
+                self._sensors[m.name] = (m.safe, now)
+        names = {m.name for m in current}
+        for gone in [n for n in self._sensors if n not in names]:
+            del self._sensors[gone]  # disabled or removed from the settings; a return is a first sight
 
     def _roll_night(self, now: datetime.datetime) -> None:
         night = observing_night(now)

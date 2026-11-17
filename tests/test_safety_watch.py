@@ -88,11 +88,31 @@ def test_a_change_is_logged_once_with_how_long_the_state_lasted(rig, caplog):
         rig.step(wind_speed=31.0, rain_rate=0.0)  # unchanged: nothing more to say
     rig.step(wind_speed=10.0, rain_rate=0.0)
 
-    said = [m for m in messages(caplog) if m.startswith("safety:")]
+    said = [m for m in messages(caplog) if m.startswith("safety:") and " stable" not in m]
     assert len(said) == 3
     assert "SAFE (first check)" in said[0]
     assert "NOT SAFE (was safe for 1 minute" in said[1] and "wind_speed" in said[1]
     assert said[2].startswith("safety: SAFE (was not safe for 1 minute")
+
+
+def test_a_sensor_changing_between_stable_and_not_is_logged_once_each_way(rig, caplog):
+    rig.step(wind_speed=10.0, rain_rate=0.0)
+    rig.step(wind_speed=10.0, rain_rate=0.0)
+    rig.step(wind_speed=31.0, rain_rate=0.0)
+    rig.step(wind_speed=31.0, rain_rate=0.0)  # unchanged: nothing more to say
+    rig.step(wind_speed=10.0, rain_rate=0.0)
+
+    said = [m for m in messages(caplog) if " stable" in m]  # first sight of a sensor is not a change
+    assert len(said) == 2
+    assert said[0].startswith("safety: wind_speed is NOT stable (was stable for 40 seconds)")
+    assert "31 > 25" in said[0]
+    assert said[1].startswith("safety: wind_speed is stable (was not stable for 40 seconds)")
+    assert not any("rain_rate is" in m for m in said)
+
+
+def test_each_window_filling_during_the_warm_up_is_a_sensor_change(tmp_path, caplog):
+    said = [m for m in warm_rig(tmp_path, caplog, wind=10.0) if "is stable" in m]
+    assert [m.split()[1] for m in said] == ["wind_speed", "rain_rate"]  # their windows fill at 1 and 2 minutes
 
 
 def test_a_different_blocker_while_not_safe_is_logged(rig, caplog):
