@@ -84,6 +84,15 @@ def test_the_endpoint_carries_reasons_only_when_unsafe(h):
     assert value["reasons"]
 
 
+def test_safety_status_adds_each_sensors_stabilization(h):
+    h.monitor.poll()
+    value = h.monitor.endpoint_safety_status().value
+    assert value["is_safe"] is True and "reasons" not in value
+    by_name = {s["name"]: s for s in value["sensors"]}
+    assert set(by_name) == {"wind_speed", "rain_rate"}
+    assert by_name["wind_speed"]["readings"] == 1 and by_name["wind_speed"]["window_s"] == 0
+
+
 def test_unreachable_service_is_not_safe_and_says_why(h):
     h.answer, h.errors = None, ["timeout after 3.0 seconds"]
     h.monitor.poll()
@@ -198,4 +207,6 @@ def test_controller_route_is_registered_and_answers(monkeypatch):
     controller.safety_monitor = h.monitor
     paths = {r.path for r in controller.api_router.routes}
     assert "/mast/api/v1/control/is_safe" in paths
+    assert "/mast/api/v1/control/safety_status" in paths
+    assert controller.endpoint_safety_status().value["sensors"] == []
     assert controller.endpoint_is_safe().value == {"is_safe": True}  # nothing polled yet and no sun: nothing says otherwise

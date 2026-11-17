@@ -81,6 +81,15 @@ class SafetyMonitor:
         """`{"is_safe": bool}`, plus `"reasons": [str, ...]` when -- and only when -- it is not safe."""
         return CanonicalResponse(value=self.verdict().model_dump(exclude_none=True))
 
+    def endpoint_safety_status(self) -> CanonicalResponse:
+        """The verdict, and each sensor's progress through its stabilization window. See `Safety.stabilization`."""
+        return CanonicalResponse(
+            value={
+                **self.verdict().model_dump(exclude_none=True),
+                "sensors": [m.model_dump() for m in self.safety.stabilization()],
+            }
+        )
+
     # ---- the poll ----
 
     @staticmethod
