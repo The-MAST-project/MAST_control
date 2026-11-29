@@ -163,9 +163,7 @@ def test_stop_sync_dancing_goes_to_every_unit(monkeypatch):
 
 
 def test_a_wrong_name_touches_no_unit(monkeypatch):
-    response = _sync_dance(
-        _controller(monkeypatch, units_in_maintenance=["mast03"]), ["mast01", "mast03", "mast99"]
-    )
+    response = _sync_dance(_controller(monkeypatch, units_in_maintenance=["mast03"]), ["mast01", "mast03", "mast99"])
 
     assert response.failed
     assert "maintenance" in response.value["mast03"] and "not deployed" in response.value["mast99"]
