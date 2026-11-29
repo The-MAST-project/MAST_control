@@ -124,8 +124,10 @@ def test_stop_dancing_goes_to_every_unit(monkeypatch):
     assert [(c[0], c[1]) for c in FakeUnitApi.calls] == [("mast01", "stop_dancing"), ("mast02", "stop_dancing")]
 
 
-def test_the_dance_names_are_the_units(monkeypatch):
-    """control's Literal must list exactly the styles MAST_unit's `dance.STYLES` has."""
-    import typing
+def test_the_dance_styles_come_from_common():
+    """control no longer restates the style names: the `dance` parameter is common's `DanceStyle`,
+    which `common.dance` holds equal to its `STYLES` (so a figure added there is offered here)."""
+    import common.dance
 
-    assert set(typing.get_args(controller_module.DanceName)) == {"foxtrot", "waltz", "alto"}
+    assert controller_module.DanceStyle is common.dance.DanceStyle
+    assert {style.value for style in common.dance.DanceStyle} == set(common.dance.STYLES)
