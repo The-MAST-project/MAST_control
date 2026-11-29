@@ -19,7 +19,7 @@ from common.api import ControllerApi, SpecApi, UnitApi
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.config import Config, ConfigError, Site, UnitConfig
 from common.const import Const
-from common.dance import dance_path
+from common.dance import DanceStyle, dance_path
 from common.dlipowerswitch import (
     DliPowerSwitch,
 )
@@ -47,9 +47,6 @@ from common.utils import (
 from control.acquisition import Acquisitions
 from control.execution import PlanExecution
 from control.planning import Plan, Planner
-
-#: The unit's dances (MAST_unit `dance.STYLES`); control names them to refuse a typo before touching a unit.
-DanceName = Literal["foxtrot", "waltz", "alto"]
 
 #: The unit names (mast00 ... mast20), so a bad one is refused at the door and the API docs list the choices.
 UnitName = Literal[
@@ -948,7 +945,7 @@ class Controller(Activities):
         self,
         site_name: str,
         unit_names: Annotated[list[UnitName], Query()],
-        dance: DanceName = "foxtrot",
+        dance: DanceStyle = DanceStyle.foxtrot,
         timeout: float | None = None,
     ) -> CanonicalResponse:
         """Have the named units dance, all starting together.
@@ -1087,7 +1084,7 @@ class Controller(Activities):
         self,
         site_name: str,
         unit_names: Annotated[list[UnitName], Query()],
-        dance: DanceName = "foxtrot",
+        dance: DanceStyle = DanceStyle.foxtrot,
         covers: bool = False,
         timeout: float | None = None,
     ) -> CanonicalResponse:
