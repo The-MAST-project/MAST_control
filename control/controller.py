@@ -14,11 +14,12 @@ import httpx
 from fastapi import APIRouter, Query, WebSocket
 from pydantic import BaseModel, Field, ValidationError
 
-from common.activities import Activities, ControllerActivities
+from common.activities import Activities, ControllerActivities, UnitActivities
 from common.api import ControllerApi, SpecApi, UnitApi
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.config import Config, ConfigError, Site, UnitConfig
 from common.const import Const
+from common.dance import dance_path
 from common.dlipowerswitch import (
     DliPowerSwitch,
 )
@@ -963,13 +964,32 @@ class Controller(Activities):
         unit_names = list(dict.fromkeys(unit_names))
         if not unit_names:
             return CanonicalResponse(errors=["no units named"])
+        names, outcomes, refusal = await self._ready_units_for_dance(site_name, unit_names, timeout)
+        if refusal is not None:
+            return refusal
+
+        logger.info(f"{site_name}: {names} start dancing the {dance}")
+        responses = await asyncio.gather(*(UnitApi(hostname=n).put("start_dancing", params={"style": dance}) for n in names))
+        for name, response in zip(names, responses, strict=True):
+            outcomes[name] = "dancing" if response.succeeded else "refused: " + "; ".join(response.errors or ["no reason"])
+        failed = [f"{n}: {o}" for n, o in outcomes.items() if o != "dancing"]
+        return CanonicalResponse(value=outcomes, errors=failed or None)
+
+    async def _ready_units_for_dance(
+        self, site_name: str, unit_names: list[str], timeout: float
+    ) -> tuple[list[str], dict[str, str], CanonicalResponse | None]:
+        """Validate and start up the named units for a dance. Returns `(ready, outcomes, refusal)`:
+        `ready` is the started-up units in order; `outcomes` maps each other unit to why it cannot take
+        part (startup refused, or not up in time); `refusal` is a `CanonicalResponse` to return
+        untouched when a name is wrong (then nothing is started). Shared by the plain and synchronized
+        multi-unit dances."""
         outcomes: dict[str, str] = {}
         for name in unit_names:
             refusal = self._unit_lifecycle_refusal(site_name, name, "startup")
             if refusal is not None:
                 outcomes[name] = refusal
         if outcomes:  # nothing is touched when any name is wrong
-            return CanonicalResponse(value=outcomes, errors=[f"{n}: {why}" for n, why in outcomes.items()])
+            return [], {}, CanonicalResponse(value=outcomes, errors=[f"{n}: {why}" for n, why in outcomes.items()])
 
         waiting: set[str] = set()
         for name in unit_names:
@@ -992,14 +1012,7 @@ class Controller(Activities):
                 await asyncio.sleep(self.DANCE_POLL_SECONDS)
         for name in waiting - ready:
             outcomes[name] = f"not STARTED_UP after {timeout:g} s"
-
-        logger.info(f"{site_name}: {sorted(ready)} start dancing the {dance}")
-        names = sorted(ready)
-        responses = await asyncio.gather(*(UnitApi(hostname=n).put("start_dancing", params={"style": dance}) for n in names))
-        for name, response in zip(names, responses, strict=True):
-            outcomes[name] = "dancing" if response.succeeded else "refused: " + "; ".join(response.errors or ["no reason"])
-        failed = [f"{n}: {o}" for n, o in outcomes.items() if o != "dancing"]
-        return CanonicalResponse(value=outcomes, errors=failed or None)
+        return sorted(ready), outcomes, None
 
     async def endpoint_units_stop_dancing(
         self, site_name: str, unit_names: Annotated[list[UnitName], Query()]
@@ -1011,6 +1024,134 @@ class Controller(Activities):
             n: "ok" if r.succeeded else "; ".join(r.errors or ["no reason"])
             for n, r in zip(unit_names, responses, strict=True)
         }
+        failed = [f"{n}: {o}" for n, o in outcomes.items() if o != "ok"]
+        return CanonicalResponse(value=outcomes, errors=failed or None)
+
+    #: The synchronized dance's per-stage barrier: how long to wait for every unit to finish a stage.
+    #: A homing (start / end) may take longer than a step's slew, so it gets a larger ceiling. Polling
+    #: reuses `DANCE_POLL_SECONDS`.
+    SYNC_DANCE_STEP_TIMEOUT_SECONDS = 240.0
+    SYNC_DANCE_HOME_TIMEOUT_SECONDS = 300.0
+
+    async def _unit_still_sync_dancing(self, unit_name: str) -> bool | None:
+        """Whether the unit's `SyncDancing` stage flag is still raised (the stage is running), or None
+        when its status cannot be read -- which the barrier treats as not-yet-cleared, so an
+        unreachable unit times the stage out rather than passing it."""
+        response = await UnitApi(hostname=unit_name).get("status")
+        if not response.succeeded:
+            return None
+        value = response.value
+        activities = value.get("activities") if isinstance(value, dict) else getattr(value, "activities", None)
+        if activities is None:
+            return None
+        return bool(int(activities) & UnitActivities.SyncDancing)
+
+    async def _sync_dance_stage(
+        self, names: list[str], method: str, params: dict, stage: str, timeout: float
+    ) -> tuple[list[str], dict[str, str]]:
+        """One stage across every unit: fan `method` out concurrently (so they start together), then
+        barrier until each has cleared `SyncDancing`. Returns `(finished, failures)`: the units that
+        completed the stage, and name -> reason for any that refused it or did not finish in time."""
+        responses = await asyncio.gather(
+            *(UnitApi(hostname=n).put(method, params=params) for n in names), return_exceptions=True
+        )
+        failures: dict[str, str] = {}
+        dispatched: list[str] = []
+        for name, response in zip(names, responses, strict=True):
+            if isinstance(response, BaseException):
+                failures[name] = f"{stage}: {response!r}"
+            elif response.succeeded:
+                dispatched.append(name)
+            else:
+                failures[name] = f"{stage} refused: " + "; ".join(response.errors or ["no reason"])
+        deadline = time.monotonic() + timeout
+        pending = set(dispatched)
+        while pending:
+            for name in sorted(pending):
+                if await self._unit_still_sync_dancing(name) is False:
+                    pending.discard(name)
+            if pending:
+                if time.monotonic() >= deadline:
+                    for name in pending:
+                        failures[name] = f"did not finish {stage} within {timeout:g} s"
+                    break
+                await asyncio.sleep(self.DANCE_POLL_SECONDS)
+        return [n for n in dispatched if n not in failures], failures
+
+    async def _sync_dance_teardown(self, names: list[str]) -> None:
+        """All-or-abort: tell every unit to stop its synchronized dance where it is (home, close the
+        covers, end the session) -- `stop_sync_dancing`, best effort and concurrently."""
+        await asyncio.gather(*(UnitApi(hostname=n).put("stop_sync_dancing") for n in names), return_exceptions=True)
+
+    async def endpoint_units_sync_dance(
+        self,
+        site_name: str,
+        unit_names: Annotated[list[UnitName], Query()],
+        dance: DanceName = "foxtrot",
+        covers: bool = False,
+        timeout: float | None = None,
+    ) -> CanonicalResponse:
+        """Have the named units dance the figure **in step** -- a finish-barrier formation.
+
+        Units are started up first (as `units/dance`), then control drives the staged unit API one
+        stage at a time: `sync_dancing_start` (home, opening the covers with `covers`), the figure's
+        steps one `sync_dancing_step` each, and `sync_dancing_end` (home, closing the covers). Each
+        stage is fanned out to all units at once -- so they start it within milliseconds of one
+        another -- and then **barriered**: no unit begins the next step until every unit has finished
+        the current one (their `SyncDancing` flag clearing). A stage any unit fails tears the whole
+        formation down (`stop_sync_dancing` everywhere) rather than leaving units half-posed. `value`
+        is the per-unit outcome; `errors` names any unit that fell out.
+        """
+        timeout = self.DANCE_STARTUP_TIMEOUT_SECONDS if timeout is None else timeout
+        unit_names = list(dict.fromkeys(unit_names))
+        if not unit_names:
+            return CanonicalResponse(errors=["no units named"])
+        names, outcomes, refusal = await self._ready_units_for_dance(site_name, unit_names, timeout)
+        if refusal is not None:
+            return refusal
+        if not names:  # none came up; nothing to dance
+            return CanonicalResponse(value=outcomes, errors=[f"{n}: {why}" for n, why in outcomes.items()])
+
+        path = dance_path(dance)
+        logger.info(f"{site_name}: {names} sync-dance the {dance} ({len(path)} steps)")
+        stages = [("sync_dancing_start", {"covers": covers}, "start", self.SYNC_DANCE_HOME_TIMEOUT_SECONDS)]
+        stages += [
+            ("sync_dancing_step", {"alt": alt, "az": az}, f"step {i}", self.SYNC_DANCE_STEP_TIMEOUT_SECONDS)
+            for i, (alt, az) in enumerate(path, 1)
+        ]
+        stages += [("sync_dancing_end", {"covers": covers}, "end", self.SYNC_DANCE_HOME_TIMEOUT_SECONDS)]
+
+        dancing = names
+        for method, params, stage, stage_timeout in stages:
+            dancing, failures = await self._sync_dance_stage(dancing, method, params, stage, stage_timeout)
+            outcomes.update(failures)
+            if failures:  # all-or-abort: a stage any unit failed tears the whole formation down
+                logger.error(f"{site_name}: sync-dance {stage} failed ({failures}); tearing the formation down")
+                await self._sync_dance_teardown(names)
+                for name in dancing:
+                    outcomes[name] = f"torn down after {stage} failed elsewhere"
+                return CanonicalResponse(value=outcomes, errors=[f"{n}: {o}" for n, o in outcomes.items()])
+        for name in dancing:
+            outcomes[name] = "danced"
+        failed = [f"{n}: {o}" for n, o in outcomes.items() if o != "danced"]
+        return CanonicalResponse(value=outcomes, errors=failed or None)
+
+    async def endpoint_units_stop_sync_dancing(
+        self, site_name: str, unit_names: Annotated[list[UnitName], Query()]
+    ) -> CanonicalResponse:
+        """Stop a synchronized dance on the named units (the unit's own `stop_sync_dancing`), at once."""
+        unit_names = list(dict.fromkeys(unit_names))
+        responses = await asyncio.gather(
+            *(UnitApi(hostname=n).put("stop_sync_dancing") for n in unit_names), return_exceptions=True
+        )
+        outcomes: dict[str, str] = {}
+        for name, response in zip(unit_names, responses, strict=True):
+            if isinstance(response, BaseException):
+                outcomes[name] = repr(response)
+            elif response.succeeded:
+                outcomes[name] = "ok"
+            else:
+                outcomes[name] = "; ".join(response.errors or ["no reason"])
         failed = [f"{n}: {o}" for n, o in outcomes.items() if o != "ok"]
         return CanonicalResponse(value=outcomes, errors=failed or None)
 
@@ -1376,6 +1517,18 @@ class Controller(Activities):
             base_path + "/units/{site_name}/stop_dancing",
             tags=[tag],
             endpoint=self.endpoint_units_stop_dancing,
+            methods=["PUT"],
+        )
+        router.add_api_route(
+            base_path + "/units/{site_name}/sync_dance",
+            tags=[tag],
+            endpoint=self.endpoint_units_sync_dance,
+            methods=["PUT"],
+        )
+        router.add_api_route(
+            base_path + "/units/{site_name}/stop_sync_dancing",
+            tags=[tag],
+            endpoint=self.endpoint_units_stop_sync_dancing,
             methods=["PUT"],
         )
 
