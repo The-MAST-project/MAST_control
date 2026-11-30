@@ -9,8 +9,9 @@ collection and are re-read on every poll, so an edit takes effect within one int
 One thread, not one per sensor: `SafetyApi` is a singleton whose `errors` list is shared, so
 concurrent calls would overwrite each other's, and one request already returns every sensor.
 
-Safe means no enabled sensor says otherwise -- with none enabled (or no `safety` document for the
-site) it is safe.
+Safe means no enabled sensor says otherwise -- with a `safety` document whose sensors are all disabled
+it is safe. With nothing to decide on -- before the settings are loaded, or no `safety` document for the
+site -- it is not.
 """
 
 import asyncio
@@ -50,7 +51,7 @@ class SafetyMonitor:
         interval: datetime.timedelta = POLL_INTERVAL,
     ):
         """`settings` gives `(safety document, this machine's site, project)`; by default the config DB's."""
-        self.safety = Safety()
+        self.safety = Safety(awaiting_config=True)  # not safe until the settings are in
         self._settings = settings or self._settings_from_config
         self._fetch = fetch
         self._interval = interval
@@ -78,8 +79,61 @@ class SafetyMonitor:
         return self.safety.verdict()
 
     def endpoint_is_safe(self) -> CanonicalResponse:
-        """`{"is_safe": bool}`, plus `"reasons": [str, ...]` when -- and only when -- it is not safe."""
-        return CanonicalResponse(value=self.verdict().model_dump(exclude_none=True))
+        """`value`: whether it is safe, as a bool."""
+        return CanonicalResponse(value=self.safety.is_safe())
+
+    def endpoint_why_not_safe(self) -> CanonicalResponse:
+        """`value`: the reasons it is not safe, as `<sensor>: <reason>` lines; empty when it is safe.
+
+        A sensor still filling its window says `initializing in <n> seconds`; one that is back within
+        its limits but whose window still holds a bad reading says `stabilizing in <n> seconds`.
+        """
+        return CanonicalResponse(value=self.safety.reasons())
+
+    def endpoint_safety_config(self) -> CanonicalResponse:
+        """`value`: the `safety` document `Config()` holds now; `{}` when there is none.
+
+        Read from the configuration, which follows the database, not from what the monitor last applied: the
+        monitor picks a change up at its next poll, so for a few seconds the two can differ.
+        """
+        try:
+            document, _site, _project = self._settings()
+        except ConfigError as e:
+            return CanonicalResponse(errors=[str(e)])
+        return CanonicalResponse(value=document.model_dump() if document is not None else {})
+
+    def endpoint_safety_enabled_sensors(self) -> CanonicalResponse:
+        """`value`: the names of the sensors that count (the enabled ones)."""
+        return CanonicalResponse(value=self.safety.sensor_names(enabled_only=True))
+
+    def endpoint_safety_all_sensors(self) -> CanonicalResponse:
+        """`value`: the names of every configured sensor, enabled or not."""
+        return CanonicalResponse(value=self.safety.sensor_names(enabled_only=False))
+
+    def endpoint_safety_sensor(self, sensor_name: str) -> CanonicalResponse:
+        """`value`: one sensor's state, its readings (within its window) and why it is not safe.
+
+        `window_s` is its stabilization window; `wait_s` is, while it is `initializing` or `stabilizing`,
+        the seconds until it can be safe if nothing changes (the number in the reason's text), else null.
+        """
+        model = self.safety.sensor(sensor_name)
+        if model is None:
+            return CanonicalResponse(errors=[f"no sensor named '{sensor_name}'"])
+        window_s = getattr(model.settings, "settling", None) or 0
+        return CanonicalResponse(
+            value={
+                "name": model.name,
+                "state": model.state,
+                "safe": model.safe,
+                "station": model.station,
+                "window_s": window_s,
+                "wait_s": model.wait_s,
+                "last_update": model.last_update,
+                "settings": model.settings.model_dump() if model.settings else None,
+                "readings": [r.model_dump() for r in model.readings],
+                "why_not_safe": model.reasons_for_not_safe or [],
+            }
+        )
 
     def endpoint_safety_status(self) -> CanonicalResponse:
         """The verdict, and each sensor's progress through its stabilization window. See `Safety.stabilization`."""

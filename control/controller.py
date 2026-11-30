@@ -859,11 +859,31 @@ class Controller(Activities):
             return CanonicalResponse(value=ret.model_dump())
 
     def endpoint_is_safe(self) -> CanonicalResponse:
-        """`{"is_safe": bool}`, plus `"reasons": [str, ...]` when it is not safe. See `control.safety`."""
+        """Whether it is safe to observe, as a bool. See `control.safety`."""
         return self.safety_monitor.endpoint_is_safe()
 
+    def endpoint_why_not_safe(self) -> CanonicalResponse:
+        """The reasons it is not safe (empty when it is). See `control.safety`."""
+        return self.safety_monitor.endpoint_why_not_safe()
+
+    def endpoint_safety_config(self) -> CanonicalResponse:
+        """The safety configuration in force. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_config()
+
+    def endpoint_safety_enabled_sensors(self) -> CanonicalResponse:
+        """The names of the enabled sensors. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_enabled_sensors()
+
+    def endpoint_safety_all_sensors(self) -> CanonicalResponse:
+        """The names of every configured sensor. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_all_sensors()
+
+    def endpoint_safety_sensor(self, sensor_name: str) -> CanonicalResponse:
+        """One sensor's state, readings and reasons. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_sensor(sensor_name)
+
     def endpoint_safety_status(self) -> CanonicalResponse:
-        """The `is_safe` answer plus each sensor's stabilization progress. See `control.safety`."""
+        """The verdict plus each sensor's stabilization progress. See `control.safety`."""
         return self.safety_monitor.endpoint_safety_status()
 
     def endpoint_controller_status(self) -> CanonicalResponse:
@@ -1476,8 +1496,16 @@ class Controller(Activities):
         router.add_api_route(base_path + "/startup", tags=[tag], endpoint=self.startup)
         router.add_api_route(base_path + "/shutdown", tags=[tag], endpoint=self.shutdown)
         # Is it safe to observe: one centralised answer for the units, the scheduler and the rest.
-        router.add_api_route(base_path + "/is_safe", tags=[tag], endpoint=self.endpoint_is_safe)
-        router.add_api_route(base_path + "/safety_status", tags=[tag], endpoint=self.endpoint_safety_status)
+        tag = "safety"
+        safety_base = base_path + "/safety"
+        router.add_api_route(safety_base + "/is_safe", tags=[tag], endpoint=self.endpoint_is_safe)
+        router.add_api_route(safety_base + "/why_not_safe", tags=[tag], endpoint=self.endpoint_why_not_safe)
+        router.add_api_route(safety_base + "/config", tags=[tag], endpoint=self.endpoint_safety_config)
+        router.add_api_route(safety_base + "/enabled_sensors", tags=[tag], endpoint=self.endpoint_safety_enabled_sensors)
+        router.add_api_route(safety_base + "/all_sensors", tags=[tag], endpoint=self.endpoint_safety_all_sensors)
+        router.add_api_route(safety_base + "/sensor/{sensor_name}", tags=[tag], endpoint=self.endpoint_safety_sensor)
+        router.add_api_route(safety_base + "/status", tags=[tag], endpoint=self.endpoint_safety_status)
+        tag = "Control"
         # The workload in progress, a plan or a batch: there is only ever one (6.6).
         router.add_api_route(base_path + "/abort", tags=[tag], endpoint=self.endpoint_abort, methods=["PUT"])
 

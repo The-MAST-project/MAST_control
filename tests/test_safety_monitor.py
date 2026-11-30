@@ -75,13 +75,34 @@ def test_unsafe_value_is_reported_with_the_reason(h):
 
 def test_the_endpoint_carries_reasons_only_when_unsafe(h):
     h.monitor.poll()
-    assert h.monitor.endpoint_is_safe().value == {"is_safe": True}
+    assert h.monitor.endpoint_is_safe().value is True
+    assert h.monitor.endpoint_why_not_safe().value == []
 
     h.answer = service(age_s=1, wind_speed=31.0, rain_rate=0.0)
     h.monitor.poll()
-    value = h.monitor.endpoint_is_safe().value
-    assert value["is_safe"] is False
-    assert value["reasons"]
+    assert h.monitor.endpoint_is_safe().value is False
+    assert h.monitor.endpoint_why_not_safe().value
+
+
+def test_sensors_and_one_sensor(h):
+    h.monitor.poll()
+    assert h.monitor.endpoint_safety_enabled_sensors().value == ["wind_speed", "rain_rate"]
+    assert h.monitor.endpoint_safety_all_sensors().value == ["wind_speed", "rain_rate"]
+    value = h.monitor.endpoint_safety_sensor("wind_speed").value
+    assert value["name"] == "wind_speed" and value["state"] == "safe" and value["why_not_safe"] == []
+    assert value["window_s"] == 0 and value["wait_s"] is None
+    assert len(value["readings"]) == 1
+    response = h.monitor.endpoint_safety_sensor("nope")
+    assert response.failed and "nope" in response.errors[0]
+
+
+def test_config_is_what_the_configuration_holds_now(h):
+    # before any poll, and without the monitor having applied anything
+    assert set(h.monitor.endpoint_safety_config().value["sensors"]) == {"wind_speed", "rain_rate"}
+    h.document = SafetyConfig(site="ns", sensors={"wind_speed": {"max": 5.0}})
+    assert set(h.monitor.endpoint_safety_config().value["sensors"]) == {"wind_speed"}  # not yet polled
+    h.document = None
+    assert h.monitor.endpoint_safety_config().value == {}
 
 
 def test_safety_status_adds_each_sensors_stabilization(h):
@@ -139,9 +160,18 @@ def test_a_repeated_reading_is_counted_once(h):
 
 
 def test_no_enabled_sensors_is_safe_and_the_service_is_not_asked(h):
-    h.document = None
+    h.document = SafetyConfig(site="ns", sensors={"wind_speed": {"enabled": False}})
     h.monitor.poll()
     assert h.monitor.verdict().is_safe
+    assert h.fetches == 0
+
+
+def test_not_safe_while_there_is_nothing_to_decide_on(h):
+    assert h.monitor.endpoint_is_safe().value is False  # settings not loaded yet
+    assert h.monitor.endpoint_why_not_safe().value == ["safety: safety settings not loaded yet"]
+    h.document = None
+    h.monitor.poll()
+    assert h.monitor.endpoint_why_not_safe().value == ["safety: no safety configuration for this site"]
     assert h.fetches == 0
 
 
@@ -206,7 +236,10 @@ def test_controller_route_is_registered_and_answers(monkeypatch):
     h = Harness()
     controller.safety_monitor = h.monitor
     paths = {r.path for r in controller.api_router.routes}
-    assert "/mast/api/v1/control/is_safe" in paths
-    assert "/mast/api/v1/control/safety_status" in paths
+    base = "/mast/api/v1/control/safety"
+    for leaf in ("is_safe", "why_not_safe", "config", "enabled_sensors", "all_sensors", "sensor/{sensor_name}", "status"):
+        assert f"{base}/{leaf}" in paths
+    assert not {"/mast/api/v1/control/is_safe", "/mast/api/v1/control/safety_status"} & paths
+    assert all(r.tags == ["safety"] for r in controller.api_router.routes if r.path.startswith(base))
     assert controller.endpoint_safety_status().value["sensors"] == []
-    assert controller.endpoint_is_safe().value == {"is_safe": True}  # nothing polled yet and no sun: nothing says otherwise
+    assert controller.endpoint_is_safe().value is False  # nothing polled yet: not enough to say it is safe
