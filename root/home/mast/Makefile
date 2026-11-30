@@ -20,18 +20,17 @@ DEPLOYED := \
     etc/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml \
     etc/ssl/certs/$(HOSTNAME).crt:/etc/ssl/certs/$(HOSTNAME).crt \
     usr/local/share/ca-certificates/mast-local-ca.crt:/usr/local/share/ca-certificates/mast-local-ca.crt \
-    home/mast/.config/systemd/user/mast-control.service:$(HOME)/.config/systemd/user/mast-control.service
+    etc/systemd/system/mast-control.service:/etc/systemd/system/mast-control.service \
+    etc/systemd/system/mast-gui.service:/etc/systemd/system/mast-gui.service
 
-# Divergences that are known and deliberately not failures. mast-control.service
-# is absent from mast-ns-control, and that host is not this work's to change:
-# whether the control service belongs there, and in what form, is its owner's
-# call. Reported on every run so it stays visible, but it does not fail the
-# check -- a drift check that is always red is a drift check nobody reads.
-TOLERATED := $(HOME)/.config/systemd/user/mast-control.service
+# Divergences that are known and deliberately not failures: none at present. Anything listed
+# here is reported on every run so it stays visible, but does not fail the check -- a drift
+# check that is always red is a drift check nobody reads.
+TOLERATED :=
 
 help:
 	@echo "Targets:"
-	@echo "  deploy-control-services  Copy and enable user systemd services for MAST_control"
+	@echo "  deploy-control-services  Install the mast-control and mast-gui systemd units; does NOT enable or start them (needs root)"
 	@echo "  make-certs               Generate local CA and server cert (outputs to repo + /tmp)"
 	@echo "  deploy-certs             Install certs into /etc/ssl and reload nginx (needs root)"
 	@echo "  deploy-nginx             Install the nginx vhost, test it, reload (needs root)"
@@ -152,12 +151,18 @@ deploy-prometheus:
 	    | tr ',' '\n' | grep -o '"instance":"[^"]*"' | sort -u; \
 	[ $$ok -eq 1 ]
 
+# Install the systemd units for the controller and the GUI. Installed only: not enabled, not started.
+# Enabling is a separate, deliberate step, because it decides what runs at boot on the control host:
+#     systemctl enable --now mast-control mast-gui      (mast-gui requires mast-control)
+# Do not start them while the controller or the GUI is already running some other way (a debugger
+# session, say): both listen on fixed ports, and the second one fails to bind.
 deploy-control-services:
-	cp $(SRC).config/systemd/user/mast-control.service $(HOME)/.config/systemd/user/
-	systemctl --user daemon-reload
-	systemctl --user enable --now mast-control
-	@echo "mast-control service deployed and started"
-	@systemctl --user status mast-control --no-pager
+	@[ "$(shell id -u)" = "0" ] || { echo "Error: deploy-control-services must be run as root"; exit 1; }
+	install -m 644 $(REPO_ROOT)/root/etc/systemd/system/mast-control.service /etc/systemd/system/mast-control.service
+	install -m 644 $(REPO_ROOT)/root/etc/systemd/system/mast-gui.service /etc/systemd/system/mast-gui.service
+	systemctl daemon-reload
+	@echo "mast-control and mast-gui installed; not enabled, not started."
+	@echo "To run them: systemctl enable --now mast-control mast-gui"
 
 # Is the host still what this repo says it is?
 #

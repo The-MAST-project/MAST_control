@@ -1,0 +1,23 @@
+[Unit]
+Description=MAST Control Server (FastAPI / uvicorn)
+Documentation=file:///home/mast/src/mast-control-code/control/root/README.md
+After=network-online.target mongod.service
+Wants=network-online.target mongod.service
+
+[Service]
+Type=simple
+User=mast
+Group=mast
+WorkingDirectory=/home/mast/src/mast-control-code/control
+# app.py runs uvicorn itself, on the host and port the config DB gives for the "control" service.
+ExecStart=/home/mast/src/mast-control-code/.venv/bin/python app.py
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+# Shutdown waits for the controller to wind down; give it time before SIGKILL.
+TimeoutStopSec=60
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -51,11 +51,9 @@ file, `ok` / `DRIFTED` / `MISSING`, with a unified diff under each drifted one, 
 `-` host, `+` repo.
 
 A `tolerated` line is a divergence that is known and deliberately not a failure. The
-Makefile's `TOLERATED` variable holds them, currently just
-`mast-control.service`, which is absent from `mast-ns-control`: whether the control
-service belongs on that host, and in what form, is its owner's call and not this repo's.
-It is printed on every run so it stays visible, and it does not turn the check red — a
-drift check that is always red is one nobody reads.
+Makefile's `TOLERATED` variable holds them; there are none at present. They would be
+printed on every run so they stay visible, without turning the check red — a drift check
+that is always red is one nobody reads.
 
 Two things it does not do. It knows only the files listed in the Makefile's `DEPLOYED`
 variable, so a file added under `root/` without an entry there is invisible to it — add
@@ -65,7 +63,7 @@ and review it like any other.
 
 ## Deploying
 
-Both targets run **on the host**, as root, from a checkout there
+These targets run **on the host**, as root, from a checkout there
 (`/home/mast/PycharmProjects/MAST_control`), from `root/home/mast/`. Nothing here
 reaches out over the network — there is no `ssh` or `scp` in the Makefile.
 
@@ -73,6 +71,7 @@ reaches out over the network — there is no `ssh` or `scp` in the Makefile.
 cd <checkout>/root/home/mast
 sudo make deploy-nginx        # vhost -> /etc/nginx/conf.d, nginx -t, reload
 sudo make deploy-prometheus   # promtool check, prometheus.yml -> /etc, SIGHUP
+sudo make deploy-control-services   # the mast-control and mast-gui units -> /etc/systemd/system; NOT enabled, NOT started
 ```
 
 `deploy-nginx` refuses while `/etc/nginx/sites-enabled/default` exists. That stock
@@ -138,7 +137,6 @@ keeping apart.
   are down, so those locations answer 502. Whether they ever served here, what owns them,
   and when they last ran are all unknown — deliberately out of scope, and their nginx
   locations were left exactly as found.
-- **`mast-control.service`**, per the tolerated entry above.
 - **`grafana.ini`.** Unreadable by the `mast` account and never inspected.
 - **Whether the units trust the local CA**, which decides whether an operator browsing to
   `https://mast-ns-control.weizmann.ac.il` from a unit sees a warning. Untested, and the
