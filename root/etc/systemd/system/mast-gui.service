@@ -1,0 +1,25 @@
+[Unit]
+Description=MAST GUI (Django / uvicorn)
+Documentation=file:///home/mast/src/mast-control-code/gui/docs/reverse-proxy.md
+# The GUI is a front end of the controller: starting it starts mast-control, and stopping or
+# restarting mast-control stops or restarts it.
+Requires=mast-control.service
+After=network-online.target mast-control.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mast
+Group=mast
+WorkingDirectory=/home/mast/src/mast-control-code/gui
+# One process: the channel layer is in memory. nginx proxies /mast-dash/ and /static/ to this port.
+# The ASGI app (MAST_gui/asgi.py) takes the URL prefix from nginx's X-Proxy-Base and serves /static/.
+ExecStart=/home/mast/src/mast-control-code/.venv/bin/python -m uvicorn MAST_gui.asgi:application --host 0.0.0.0 --port 8010 --lifespan off
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
