@@ -6,7 +6,7 @@ decides. Nothing here decides anything: see `Safety` for the rules (stabilizatio
 stale readings) and `common.config.safety` for the settings, which live in the config DB's `safety`
 collection and are re-read on every poll, so an edit takes effect within one interval.
 
-One thread, not one per sensor: `SafetyApi` is a singleton whose `errors` list is shared, so
+One thread, not one per sensor: `RawSafetyApi` is a singleton whose `errors` list is shared, so
 concurrent calls would overwrite each other's, and one request already returns every sensor.
 
 Safe means no enabled sensor says otherwise -- with a `safety` document whose sensors are all disabled
@@ -19,7 +19,7 @@ import datetime
 from collections.abc import Callable
 from typing import Any
 
-from common.api import SafetyApi
+from common.api import RawSafetyApi
 from common.canonical import CanonicalResponse
 from common.config import Config
 from common.config.local import ConfigError
@@ -37,7 +37,7 @@ REQUEST_TIMEOUT = 3.0  # seconds; well inside POLL_INTERVAL
 
 def fetch_station_sensors() -> tuple[dict[str, dict] | None, list[str]]:
     """Every sensor of `STATION`, as the service gives them, or `(None, the reasons it could not be had)`."""
-    api = SafetyApi()
+    api = RawSafetyApi()
     sensors = asyncio.run(api.sensors(STATION, timeout=REQUEST_TIMEOUT))
     return sensors, list(api.errors)
 
