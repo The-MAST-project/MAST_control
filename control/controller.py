@@ -47,6 +47,7 @@ from common.utils import (
 from control.acquisition import Acquisitions
 from control.execution import PlanExecution
 from control.planning import Plan, Planner
+from control.safety import SafetyMonitor
 
 #: The unit names (mast00 ... mast20), so a bad one is refused at the door and the API docs list the choices.
 UnitName = Literal[
@@ -578,6 +579,10 @@ class Controller(Activities):
         self.refresh()
         self.fetch_timer.start()
 
+        # The weather-service poll behind `GET /is_safe`. Its thread is a daemon and never raises.
+        self.safety_monitor = SafetyMonitor()
+        self.safety_monitor.start()
+
         # Register cleanup on program exit
         atexit.register(self._cleanup_on_exit)
 
@@ -852,6 +857,34 @@ class Controller(Activities):
                     )
 
             return CanonicalResponse(value=ret.model_dump())
+
+    def endpoint_is_safe(self) -> CanonicalResponse:
+        """Whether it is safe to observe, as a bool. See `control.safety`."""
+        return self.safety_monitor.endpoint_is_safe()
+
+    def endpoint_why_not_safe(self) -> CanonicalResponse:
+        """The reasons it is not safe (empty when it is). See `control.safety`."""
+        return self.safety_monitor.endpoint_why_not_safe()
+
+    def endpoint_safety_config(self) -> CanonicalResponse:
+        """The safety configuration in force. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_config()
+
+    def endpoint_safety_enabled_sensors(self) -> CanonicalResponse:
+        """The names of the enabled sensors. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_enabled_sensors()
+
+    def endpoint_safety_all_sensors(self) -> CanonicalResponse:
+        """The names of every configured sensor. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_all_sensors()
+
+    def endpoint_safety_sensor(self, sensor_name: str) -> CanonicalResponse:
+        """One sensor's state, readings and reasons. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_sensor(sensor_name)
+
+    def endpoint_safety_status(self) -> CanonicalResponse:
+        """The verdict plus each sensor's stabilization progress. See `control.safety`."""
+        return self.safety_monitor.endpoint_safety_status()
 
     def endpoint_controller_status(self) -> CanonicalResponse:
         """
@@ -1443,6 +1476,8 @@ class Controller(Activities):
         # Stop timers
         if hasattr(self, "fetch_timer") and self.fetch_timer:
             self.fetch_timer.cancel()
+        if hasattr(self, "safety_monitor"):
+            self.safety_monitor.stop()
 
         # Shutdown executor gracefully
         if hasattr(self, "executor"):
@@ -1460,6 +1495,17 @@ class Controller(Activities):
         router.add_api_route(base_path + "/status", tags=[tag], endpoint=self.status)
         router.add_api_route(base_path + "/startup", tags=[tag], endpoint=self.startup)
         router.add_api_route(base_path + "/shutdown", tags=[tag], endpoint=self.shutdown)
+        # Is it safe to observe: one centralised answer for the units, the scheduler and the rest.
+        tag = "safety"
+        safety_base = base_path + "/safety"
+        router.add_api_route(safety_base + "/is_safe", tags=[tag], endpoint=self.endpoint_is_safe)
+        router.add_api_route(safety_base + "/why_not_safe", tags=[tag], endpoint=self.endpoint_why_not_safe)
+        router.add_api_route(safety_base + "/config", tags=[tag], endpoint=self.endpoint_safety_config)
+        router.add_api_route(safety_base + "/enabled_sensors", tags=[tag], endpoint=self.endpoint_safety_enabled_sensors)
+        router.add_api_route(safety_base + "/all_sensors", tags=[tag], endpoint=self.endpoint_safety_all_sensors)
+        router.add_api_route(safety_base + "/sensor/{sensor_name}", tags=[tag], endpoint=self.endpoint_safety_sensor)
+        router.add_api_route(safety_base + "/status", tags=[tag], endpoint=self.endpoint_safety_status)
+        tag = "Control"
         # The workload in progress, a plan or a batch: there is only ever one (6.6).
         router.add_api_route(base_path + "/abort", tags=[tag], endpoint=self.endpoint_abort, methods=["PUT"])
 
