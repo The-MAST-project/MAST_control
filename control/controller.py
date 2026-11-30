@@ -27,6 +27,7 @@ from common.filer import Filer
 from common.mast_logging import get_logger
 from common.models.assignments import AssignmentNotification
 from common.models.batches import Batch
+from common.models.enclosure import EnclosureName
 from common.models.plans import PlanStage
 from common.models.statuses import (
     BaseStatus,
@@ -45,6 +46,7 @@ from common.utils import (
     time_stamp,
 )
 from control.acquisition import Acquisitions
+from control.enclosure import EnclosureMonitor
 from control.execution import PlanExecution
 from control.planning import Plan, Planner
 from control.safety import SafetyMonitor
@@ -583,6 +585,10 @@ class Controller(Activities):
         self.safety_monitor = SafetyMonitor()
         self.safety_monitor.start()
 
+        # The enclosures' roofs and walls, read from their PLC panels. Read-only; its thread is a daemon.
+        self.enclosure_monitor = EnclosureMonitor()
+        self.enclosure_monitor.start()
+
         # Register cleanup on program exit
         atexit.register(self._cleanup_on_exit)
 
@@ -885,6 +891,14 @@ class Controller(Activities):
     def endpoint_safety_status(self) -> CanonicalResponse:
         """The verdict plus each sensor's stabilization progress. See `control.safety`."""
         return self.safety_monitor.endpoint_safety_status()
+
+    def endpoint_enclosure_state(self, enclosure: EnclosureName = "north") -> CanonicalResponse:
+        """One enclosure's roof (open / closed) and walls (raised / lowered); `north` by default. See `control.enclosure`."""
+        return self.enclosure_monitor.endpoint_enclosure_state(enclosure)
+
+    def endpoint_enclosure_list(self) -> CanonicalResponse:
+        """Every enclosure and whether it is built yet. See `control.enclosure`."""
+        return self.enclosure_monitor.endpoint_enclosure_list()
 
     def endpoint_controller_status(self) -> CanonicalResponse:
         """
@@ -1478,6 +1492,8 @@ class Controller(Activities):
             self.fetch_timer.cancel()
         if hasattr(self, "safety_monitor"):
             self.safety_monitor.stop()
+        if hasattr(self, "enclosure_monitor"):
+            self.enclosure_monitor.stop()
 
         # Shutdown executor gracefully
         if hasattr(self, "executor"):
@@ -1505,6 +1521,11 @@ class Controller(Activities):
         router.add_api_route(safety_base + "/all_sensors", tags=[tag], endpoint=self.endpoint_safety_all_sensors)
         router.add_api_route(safety_base + "/sensor/{sensor_name}", tags=[tag], endpoint=self.endpoint_safety_sensor)
         router.add_api_route(safety_base + "/status", tags=[tag], endpoint=self.endpoint_safety_status)
+        # The enclosures: roof open / closed, walls raised / lowered. Read-only.
+        tag = "enclosure"
+        enclosure_base = base_path + "/enclosure"
+        router.add_api_route(enclosure_base + "/state", tags=[tag], endpoint=self.endpoint_enclosure_state)
+        router.add_api_route(enclosure_base + "/list", tags=[tag], endpoint=self.endpoint_enclosure_list)
         tag = "Control"
         # The workload in progress, a plan or a batch: there is only ever one (6.6).
         router.add_api_route(base_path + "/abort", tags=[tag], endpoint=self.endpoint_abort, methods=["PUT"])
