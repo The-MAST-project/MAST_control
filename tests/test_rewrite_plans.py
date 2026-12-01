@@ -59,11 +59,38 @@ def test_the_exposure_series_moves_repeats_included(tmp_path):
     assert "repeats" not in doc["target"] and "max_exposure_duration" not in doc["target"]
 
 
-def test_exposure_fields_without_a_spectrograph_are_left_alone(tmp_path):
+def test_exposure_fields_without_a_spectrograph_get_a_spec_with_no_instrument(tmp_path):
+    """`spec` is optional and its instrument may be None: the series is kept, not lost, and not guessed at."""
+    path = write(
+        tmp_path,
+        {
+            "requested_units": "any",
+            "target": {**TARGET, "requested_exposure_duration": 600.0, "requested_number_of_exposures": 3},
+        },
+    )
+    result = tool.rewrite_file(path, dry_run=False, resolve=no_network)
+    doc = tomlkit.parse(path.read_text()).unwrap()
+    assert result.problem is None and "new [spec] with no instrument" in "; ".join(result.changes)
+    assert doc["spec"] == {"requested_exposure_duration": 600.0, "requested_number_of_exposures": 3}
+    assert "requested_exposure_duration" not in doc["target"]
+    plan = Plan(**doc)
+    assert plan.spec is not None and plan.spec.instrument is None
+    assert plan.spec.requested_exposure_duration == 600.0 and plan.spec.requested_number_of_exposures == 3
+
+
+def test_exposure_fields_without_a_spectrograph_are_kept_on_a_second_run(tmp_path):
+    path = write(tmp_path, {"requested_units": "any", "target": {**TARGET, "requested_exposure_duration": 60.0}})
+    tool.rewrite_file(path, dry_run=False, resolve=no_network)
+    once = path.read_text()
+    again = tool.rewrite_file(path, dry_run=False, resolve=no_network)
+    assert again.problem is None and again.changes == [] and path.read_text() == once
+
+
+def test_a_dry_run_says_what_it_would_do_and_writes_nothing(tmp_path):
     path = write(tmp_path, {"requested_units": "any", "target": {**TARGET, "requested_exposure_duration": 60.0}})
     before = path.read_text()
-    result = tool.rewrite_file(path, dry_run=False, resolve=no_network)
-    assert "no [spec]" in result.problem and path.read_text() == before
+    result = tool.rewrite_file(path, dry_run=True, resolve=no_network)
+    assert "new [spec] with no instrument" in "; ".join(result.changes) and path.read_text() == before
 
 
 def test_a_name_without_coordinates_is_resolved_and_recorded(tmp_path):

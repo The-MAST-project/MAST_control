@@ -19,7 +19,8 @@ folder):
   reported and the file left alone;
 - the exposure series -- `requested_exposure_duration`, `requested_number_of_exposures`,
   `max_exposure_duration`, `[target.repeats]` -- moves into `[spec]`; a plan with
-  none and any of them set is reported and left alone;
+  none gets a [spec] with no instrument to hold them (the plan names no spectrograph, and a plan may
+  name none);
 - the run-time keys the old model wrote (`run_folder`, `timings`, ...) are dropped.
 
 Every rewritten file must load with the new `Plan`; a file that would not is reported and
@@ -97,9 +98,15 @@ def rewrite(doc: dict, resolve=resolve_target) -> tuple[dict, list[str]]:
     if moving:
         spec = doc.get("spec")
         if spec is None:
-            raise ValueError(f"exposure fields {sorted(moving)} but no [spec] for them to describe")
-        doc["spec"] = {**dict(spec), **moving}
-        changes.append(f"moved {', '.join(sorted(moving))} into spec")
+            # `spec` is optional and its `instrument` may be None, so a plan that names no spectrograph is
+            # valid; the exposure series lives on the spectrograph model, so it goes into a [spec] with no
+            # instrument rather than being lost. (Control runs a spectrograph phase only for a plan whose
+            # [spec] has an instrument, so for this one it stays on record and does nothing.)
+            doc["spec"] = dict(moving)
+            changes.append(f"moved {', '.join(sorted(moving))} into a new [spec] with no instrument")
+        else:
+            doc["spec"] = {**dict(spec), **moving}
+            changes.append(f"moved {', '.join(sorted(moving))} into spec")
 
     if target.get("name") and not _usable_coordinates(target):
         try:
