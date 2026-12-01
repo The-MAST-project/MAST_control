@@ -28,7 +28,7 @@ from common.models.statuses import operational_but_for_cooling
 from common.models.targets import resolve_target
 from common.object_resolver import ObjectNameError
 from common.parsers import ANY_UNITS
-from control.execution import PlanExecution, UnitRunState, _get
+from control.execution import PlanExecution, _get
 
 if TYPE_CHECKING:
     from control.controller import Controller
@@ -158,7 +158,7 @@ class Acquisitions:
 
             with ThreadPoolExecutor(max_workers=len(names)) as pool:
                 statuses = dict(zip(names, pool.map(self._status, names), strict=True))
-        guiding = execution.count(UnitRunState.GUIDING)
+        guiding = execution.count_ready()
         header = f"plan {execution.plan.ulid}  {execution.outcome} (quorum {guiding} of {execution.quorum})"
         columns = ["unit", "state", "opstate", "operational", "autofocusing", "why_busy", "guiding"]
         rows = [[name, str(execution.units[name].state), *_status_cells(statuses.get(name))] for name in names]
