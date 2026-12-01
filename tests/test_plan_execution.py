@@ -11,6 +11,7 @@ import platform
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import tomlkit
@@ -320,6 +321,34 @@ class TestTheStarLock:
         execution = make(plans, site, {"mast01": FakeUnit([READY, status(acquisition=outcome("ended"))])})
         run(execution)
         assert execution.units["mast01"].errors == ["guiding: guiding ended"]
+
+
+class TestWithoutGuiding:
+    """`target.with_guiding` false: the units acquire and are left there, the handover is not asked for."""
+
+    TARGET: ClassVar[dict] = {"ra_hours": "12:30:45", "dec_degrees": "+20:15:00", "with_guiding": False}
+    DONE = status(acquisition={"state": "ended", "errors": [], "started": "t", "succeeded": True})
+
+    def test_the_handover_is_asked_for_by_default(self, site, plans):
+        unit = FakeUnit([READY, RUNNING, LOCKED])
+        run(make(plans, site, {"mast01": unit}))
+        params = dict(unit.puts[unit.put_methods().index("start_acquisition_and_guiding")][1])
+        assert params["handover_automatically_to_guider"] == "true"
+
+    def test_the_handover_is_not_asked_for_and_the_acquisition_ending_is_the_goal(self, site, plans):
+        unit = FakeUnit([READY, RUNNING, self.DONE])
+        execution = make(plans, site, {"mast01": unit}, target=self.TARGET)
+        assert run(execution) == "completed"
+        params = dict(unit.puts[unit.put_methods().index("start_acquisition_and_guiding")][1])
+        assert params["handover_automatically_to_guider"] == "false"
+        assert execution.guided == ["mast01"]  # reached its goal, before the held plan was aborted
+        assert "unit-acquired" in what(execution)
+        assert execution.quorum_reached
+
+    def test_an_acquisition_that_failed_still_fails(self, site, plans):
+        failed = status(acquisition=outcome("failed", ["no solve"]))
+        execution = make(plans, site, {"mast01": FakeUnit([READY, failed])}, target=self.TARGET)
+        assert run(execution) == "failed"
 
 
 class TestReachability:

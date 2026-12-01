@@ -46,17 +46,19 @@ class UnitRunState(StrEnum):
     FOCUSING = "focusing"
     ACQUIRING = "acquiring"
     GUIDING = "guiding"
+    ACQUIRED = "acquired"  # acquired and left there, not guiding: the plan's `target.with_guiding` is false
     FAILED = "failed"
     ABORTED = "aborted"
 
 
-TERMINAL = (UnitRunState.GUIDING, UnitRunState.FAILED, UnitRunState.ABORTED)
+TERMINAL = (UnitRunState.GUIDING, UnitRunState.ACQUIRED, UnitRunState.FAILED, UnitRunState.ABORTED)
 
 #: The event written when a unit enters a state (5.9). One per change, never per poll.
 STATE_EVENT = {
     UnitRunState.FOCUSING: "unit-focusing",
     UnitRunState.ACQUIRING: "unit-acquiring",
     UnitRunState.GUIDING: "unit-guiding",
+    UnitRunState.ACQUIRED: "unit-acquired",
     UnitRunState.FAILED: "unit-failed",
     UnitRunState.ABORTED: "unit-aborted",
 }
@@ -209,6 +211,15 @@ class PlanExecution:
     def count(self, state: UnitRunState) -> int:
         return sum(1 for run in self.units.values() if run.state is state)
 
+    def count_ready(self) -> int:
+        """Units that did what the plan asked of them: guiding, or, for a plan without guiding, acquired."""
+        return self.count(UnitRunState.GUIDING) + self.count(UnitRunState.ACQUIRED)
+
+    @property
+    def with_guiding(self) -> bool:
+        """Whether units hand over to guiding after acquiring. `target.with_guiding`, True unless the plan says not."""
+        return bool(self.plan.target.with_guiding)
+
     def run(self) -> Outcome:
         try:
             names = resolve_units(self.plan, self.sites, self.local_site)
@@ -233,9 +244,7 @@ class PlanExecution:
             verdict = self._await_verdict()
             if verdict == "completed":
                 self.quorum_reached = True
-                self.event(
-                    "quorum-reached", [", ".join(r.name for r in self.units.values() if r.state is UnitRunState.GUIDING)]
-                )
+                self.event("quorum-reached", [", ".join(self.guided)])
                 # The plan goes on: a science plan until the spectrograph has made its
                 # products, an acquisition until it is aborted -- its units keep working for
                 # it -- and either one fails as soon as fewer than `quorum` units remain (6.6).
@@ -266,7 +275,7 @@ class PlanExecution:
             while True:
                 if self.cancelled.is_set():
                     return "aborted"
-                if self.count(UnitRunState.GUIDING) >= self.quorum:
+                if self.count_ready() >= self.quorum:
                     return "completed"
                 failed = self.count(UnitRunState.FAILED) + self.count(UnitRunState.ABORTED)
                 if failed > n - self.quorum:
@@ -284,7 +293,8 @@ class PlanExecution:
         failed = [r.name for r in self.units.values() if r.state is UnitRunState.FAILED]
         verb = "quorum reached" if self.quorum_reached else "quorum not reached"
         details = [self.quorum_lost] if self.quorum_lost else []
-        details.append(f"{verb}: {len(guiding)} of {len(self.units)} guiding ({', '.join(guiding) or 'none'})")
+        what = "guiding" if self.with_guiding else "acquired"
+        details.append(f"{verb}: {len(guiding)} of {len(self.units)} {what} ({', '.join(guiding) or 'none'})")
         if failed:
             details.append(f"failed: {', '.join(failed)}")
         return details
@@ -365,7 +375,7 @@ class PlanExecution:
             run.state = state
             if errors:
                 run.errors.extend(errors)
-            if state is UnitRunState.GUIDING:
+            if state in (UnitRunState.GUIDING, UnitRunState.ACQUIRED):
                 self.guided.append(run.name)
             self._changed.notify_all()
         if state is UnitRunState.FAILED:
@@ -490,7 +500,12 @@ class PlanExecution:
             run,
             "acquisition",
             "start_acquisition_and_guiding",
-            {**coordinates, "skip_sky": "true", "handover_automatically_to_guider": "true", "plan_id": self.plan.ulid},
+            {
+                **coordinates,
+                "skip_sky": "true",
+                "handover_automatically_to_guider": "true" if self.with_guiding else "false",
+                "plan_id": self.plan.ulid,
+            },
             timeout=self.timing.autostartup_call_seconds,
         )
         timeout = float(self.plan.timeout_to_guiding or 600)
@@ -507,6 +522,10 @@ class PlanExecution:
             errors = list(_get(outcome, "errors") or [])
             if state == AcquisitionState.GUIDING and handed_over and _get(status, "guiding", False):
                 self._set(run, UnitRunState.GUIDING)
+                return
+            if not self.with_guiding and state == AcquisitionState.ENDED and _get(outcome, "succeeded", False):
+                # No handover was asked for: the acquisition ending without a failure is the goal.
+                self._set(run, UnitRunState.ACQUIRED)
                 return
             if state in (AcquisitionState.FAILED, AcquisitionState.ABORTED):
                 raise _UnitFailedError(step, "; ".join(errors) or str(state))
@@ -558,10 +577,11 @@ class PlanExecution:
                 why = f"status: unreachable for {self.timing.unreachable_seconds:g} s"
             self.event("unit-stopped-guiding", [name])
             self._set(run, UnitRunState.FAILED, [why])
-        guiding = self.count(UnitRunState.GUIDING)
-        if guiding >= self.quorum:
+        ready = self.count_ready()
+        if ready >= self.quorum:
             return True
-        self.quorum_lost = f"quorum {self.quorum} lost: {guiding} of {len(self.units)} guiding"
+        what = "guiding" if self.with_guiding else "acquired"
+        self.quorum_lost = f"quorum {self.quorum} lost: {ready} of {len(self.units)} {what}"
         return False
 
     def _hold(self) -> Outcome | None:

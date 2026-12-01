@@ -158,7 +158,7 @@ class TestTheTable:
                 "mast05": UnitRun("mast05", UnitRunState.FAILED, ["operational: mount: not connected"]),
                 "mast07": UnitRun("mast07", UnitRunState.ACQUIRING),
             },
-            count=lambda state: 1 if state is UnitRunState.GUIDING else 0,
+            count_ready=lambda: 1,
         )
         controller.last_execution = execution
         table = acquisitions(
