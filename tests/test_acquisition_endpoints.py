@@ -5,6 +5,7 @@ No network: the name resolver is stubbed, and so are the units and the controlle
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -220,3 +221,73 @@ class TestSubmitPlan:
         response = planner.submit_plan(body)
         assert response.failed and "could not resolve" in response.errors[0]
         assert not list(tmp_path.iterdir())
+
+
+class TestTransitionsLeaveEvents:
+    """Every move between folders records an event; approving also sets `approved`, which is
+    what the scheduler selects on."""
+
+    ULID = "01JAD8Q4ZK7V3M2XG9T6R5N0HB"
+
+    @pytest.fixture
+    def planner(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(planning_module, "_do_scrape", lambda: None)
+        planner = object.__new__(Planner)
+        planner.submitted_folder = SimpleNamespace(folder_path=tmp_path / "submitted", refresh=lambda: None)
+        for name in ("pending", "postponed", "deleted"):
+            setattr(planner, f"{name}_folder", SimpleNamespace(folder_path=tmp_path / name, refresh=lambda: None))
+        for d in ("submitted", "pending", "postponed", "deleted"):
+            (tmp_path / d).mkdir()
+        body = {"ulid": self.ULID, "requested_units": ["mast01"], "target": {"ra_hours": "1", "dec_degrees": "2"}}
+        assert planner.submit_plan(body).succeeded
+        return planner
+
+    def _plan(self, planner, folder):
+        from common.models.plans import Plan
+
+        path = folder.folder_path / f"PLAN_{self.ULID}.toml"
+        plan = Plan.from_toml_file(str(path))
+        plan.full_path = path  # what the folder loader sets
+        return plan
+
+    def _doc(self, folder, tmp_path) -> dict:
+        return tomlkit.parse((tmp_path / folder / f"PLAN_{self.ULID}.toml").read_text()).unwrap()
+
+    def test_approving_sets_the_flag_and_records_the_event(self, planner, tmp_path):
+        planner.do_approve_plan(self._plan(planner, planner.submitted_folder), by="Ada Lovelace")
+        doc = self._doc("pending", tmp_path)
+        assert doc["approved"] is True
+        assert [e["what"] for e in doc["events"]] == ["submitted", "approved"]
+        assert doc["events"][1]["details"] == ["by Ada Lovelace"]
+
+    def test_approve_plans_records_the_approver_and_refuses_what_is_not_submitted(self, planner, tmp_path):
+        folders = {"submitted": planner.submitted_folder, "pending": planner.pending_folder}
+        state = {"where": "submitted"}
+        planner.lock = threading.Lock()
+        planner.plan_folders = []
+        planner.refresh = lambda: None
+        planner.locate_plan = lambda ulid: (
+            (planning_module.PlanState(state["where"]), self._plan(planner, folders[state["where"]]))
+            if ulid == self.ULID
+            else None
+        )
+        assert planner.approve_plans([self.ULID], by="Ada Lovelace").succeeded
+        assert self._doc("pending", tmp_path)["events"][-1]["details"] == ["by Ada Lovelace"]
+
+        state["where"] = "pending"
+        response = planner.approve_plans([self.ULID], by="Ada Lovelace")
+        assert "only a submitted plan can be approved" in response.errors[0]
+        assert planner.approve_plans(["01JAD8Q4ZK7V3M2XG9T6R5N0XX"]).errors == ["plan 01JAD8Q4ZK7V3M2XG9T6R5N0XX: not found"]
+
+    def test_postponing_reviving_and_deleting_each_record_an_event_and_who(self, planner, tmp_path):
+        planner.do_approve_plan(self._plan(planner, planner.submitted_folder), by="Ada")
+        planner.do_postpone_plan(self._plan(planner, planner.pending_folder), by="Bo")
+        planner.do_revive_plan(self._plan(planner, planner.postponed_folder), by="Cy")
+        planner.do_delete_plan(self._plan(planner, planner.pending_folder))
+        events = self._doc("deleted", tmp_path)["events"]
+        assert [(e["what"], e["details"]) for e in events[1:]] == [
+            ("approved", ["by Ada"]),
+            ("postponed", ["by Bo"]),
+            ("revived", ["by Cy"]),
+            ("deleted", ["by unknown"]),
+        ]
