@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 from collections.abc import Callable
 from enum import StrEnum
@@ -6,7 +7,7 @@ from threading import Lock
 from typing import Annotated
 
 import ulid
-from fastapi import Body
+from fastapi import Body, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
@@ -19,7 +20,7 @@ from common.models.plan_scraping import ScrapingResults
 from common.models.plans import DEFAULT_TIMEOUT_TO_GUIDING, Plan, plan_to_toml
 from common.models.spectrographs import SpectrographModel
 from common.models.targets import resolve_target
-from common.object_resolver import ObjectNameError
+from common.object_resolver import ObjectNameError, describe_object_type, resolve_object_name
 from common.paths import PathMaker
 from common.utils import function_name
 
@@ -392,6 +393,38 @@ class Planner:
         except Exception as e:  # noqa: BLE001 -- API endpoint: any failure must come back as an envelope, not a 500
             return CanonicalResponse(errors=[f"{function_name()}: {e}"])
 
+    async def resolve_name(
+        self, name: Annotated[str, Query(min_length=1, description="An object name, e.g. M101")]
+    ) -> CanonicalResponse:
+        """Coordinates (J2000, decimal) and, if the catalogue has one, the V magnitude of `name`.
+
+        Informational: for filling a plan's target; nothing is stored."""
+        try:
+            found = await asyncio.to_thread(resolve_object_name, name)
+        except ObjectNameError as e:
+            return CanonicalResponse(errors=[str(e)])
+        from astropy import units as u
+        from astropy.coordinates import SkyCoord, get_constellation
+
+        constellation = get_constellation(
+            SkyCoord(ra=found.ra_j2000_hours * u.hourangle, dec=found.dec_j2000_degs * u.deg, frame="icrs")
+        )
+        return CanonicalResponse(
+            value={
+                "name": found.name,
+                "constellation": constellation,
+                "object_type": describe_object_type(found.object_type),
+                "spectral_type": found.spectral_type,
+                "redshift": found.redshift,
+                "radial_velocity": found.radial_velocity,
+                "canonical_name": found.canonical_name,
+                "ra_hours": found.ra_j2000_hours,
+                "dec_degrees": found.dec_j2000_degs,
+                "magnitude": found.magnitude,
+                "resolver": found.database or found.resolver,
+            }
+        )
+
     def submit_plan(self, plan: Annotated[dict, Body()]) -> CanonicalResponse:
         """Store a plan in `submitted/`. A plan without a spectrograph is valid (7.1): a
         person can write the plan control generates. A target named but without both
@@ -453,6 +486,7 @@ class Planner:
         plans_base = Const.BASE_CONTROL_PATH + "/plans"
         router.add_api_route(plans_base + "/get", tags=[tag], endpoint=self.get_plans, methods=["GET"])
         router.add_api_route(plans_base + "/new", tags=[tag], endpoint=self.get_new_plan, methods=["GET"])
+        router.add_api_route(plans_base + "/resolve", tags=[tag], endpoint=self.resolve_name, methods=["GET"])
         router.add_api_route(
             plans_base + "/submit",
             tags=[tag],
