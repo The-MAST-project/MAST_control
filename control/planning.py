@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 from collections.abc import Callable
 from enum import StrEnum
@@ -6,7 +7,7 @@ from threading import Lock
 from typing import Annotated
 
 import ulid
-from fastapi import Body
+from fastapi import Body, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
@@ -19,7 +20,7 @@ from common.models.plan_scraping import ScrapingResults
 from common.models.plans import DEFAULT_TIMEOUT_TO_GUIDING, Plan, plan_to_toml
 from common.models.spectrographs import SpectrographModel
 from common.models.targets import resolve_target
-from common.object_resolver import ObjectNameError
+from common.object_resolver import ObjectNameError, describe_object_type, resolve_object_name
 from common.paths import PathMaker
 from common.utils import function_name
 
@@ -49,6 +50,10 @@ def _load_scraping_results():
 
 
 PLAN_PATH_PATTERN: str = f"*/{Const.PlanFileNamePattern}"
+
+
+#: Who is acting, as the GUI knows them; recorded in the event of the move (not an authenticated identity).
+By = Annotated[str | None, Query(description="Who is acting, as the GUI knows them.")]
 
 
 def _annotate_products(plans: list[Plan]) -> list[Plan]:
@@ -221,9 +226,9 @@ class Planner:
             logger.warning(f"Planner init: scrape failed: {e}")
 
         self.transitions: dict[PlanState, list[tuple[PlanState, Callable]]] = {
-            PlanState.submitted: [
-                (PlanState.pending, self.do_revive_plan),
-            ],
+            # submitted -> pending is `approve_plans`, which records who approved: not a transition
+            # that can be asked for without saying by whom.
+            PlanState.submitted: [],
             PlanState.pending: [
                 (PlanState.in_progress, self.do_execute_plan),
                 (PlanState.postponed, self.do_postpone_plan),
@@ -253,22 +258,22 @@ class Planner:
 
         self.lock = Lock()
 
-    def transition_to_postponed(self, plan_ids: list[str]) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.postponed)
+    def transition_to_postponed(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.postponed, by)
 
-    def transition_to_pending(self, plan_ids: list[str]) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.pending)
+    def transition_to_pending(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.pending, by)
 
-    def transition_to_deleted(self, plan_ids: list[str]) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.deleted)
+    def transition_to_deleted(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.deleted, by)
 
-    async def transition_to_in_progress(self, plan_ids: list[str]) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.in_progress)
+    async def transition_to_in_progress(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.in_progress, by)
 
     def transition_to_completed(self, plan_ids: list[str]) -> CanonicalResponse:
         return self.transition_plans(plan_ids, PlanState.completed)
 
-    def transition_plans(self, plan_ids: list[str], target_state: PlanState) -> CanonicalResponse:
+    def transition_plans(self, plan_ids: list[str], target_state: PlanState, by: str | None = None) -> CanonicalResponse:
         errors = []
         for plan_id in plan_ids:
             result = self.locate_plan(plan_id)
@@ -280,7 +285,7 @@ class Planner:
             for state, action in transitions:
                 if state == target_state:
                     try:
-                        action(plan)
+                        action(plan, by)
                     except Exception as e:  # noqa: BLE001 -- action is an arbitrary transition callable; one plan's failure must not stop the batch
                         error = f"error transitioning plan {plan_id} to state {target_state}: {e}"
                         errors.append(error)
@@ -367,28 +372,62 @@ class Planner:
                     return (PlanState(folder.folder_name), matching_plans[0])
         return None
 
-    def do_postpone_plan(self, plan: Plan):
+    def _move_plan(self, plan: Plan, folder: PlansFolder, what: str, details: list[str] | None = None, **fields) -> None:
+        """Move ``plan`` into ``folder`` and record ``what`` in its file, with ``fields`` set in
+        the same write. Every transition leaves an event: it is how the plans are told apart by
+        when they were last handled."""
         assert plan is not None and plan.full_path is not None
-        new_path = self.postponed_folder.folder_path / plan.full_path.name
+        new_path = folder.folder_path / plan.full_path.name
 
-        logger.debug(f"postponing plan {plan.ulid}, moving {plan.full_path!s} to {new_path!s}")
+        logger.debug(f"{what} plan {plan.ulid}, moving {plan.full_path!s} to {new_path!s}")
         shutil.move(str(plan.full_path), str(new_path))
+        plan.add_event(EventModel(what=what, details=details or []), toml_path=new_path, **fields)
 
-    def do_revive_plan(self, plan: Plan):
-        assert plan is not None and plan.full_path is not None
-        new_path = self.pending_folder.folder_path / plan.full_path.name
+    @staticmethod
+    def _by(by: str | None) -> list[str]:
+        """The event details naming who acted."""
+        return [f"by {by}" if by else "by unknown"]
 
-        logger.debug(f"reviving plan {plan.ulid}, moving {plan.full_path!s} to {new_path!s}")
-        shutil.move(str(plan.full_path), str(new_path))
+    def do_postpone_plan(self, plan: Plan, by: str | None = None):
+        self._move_plan(plan, self.postponed_folder, "postponed", self._by(by))
 
-    def do_delete_plan(self, plan: Plan):
-        assert plan is not None and plan.full_path is not None
-        new_path = self.deleted_folder.folder_path / plan.full_path.name
+    def do_approve_plan(self, plan: Plan, by: str | None = None):
+        """submitted -> pending. `approved` is what the scheduler looks for (scheduling.py);
+        the event says by whom."""
+        self._move_plan(plan, self.pending_folder, "approved", self._by(by), approved=True)
 
-        logger.debug(f"deleting plan {plan.ulid}, moving {plan.full_path!s} to {new_path!s}")
-        shutil.move(str(plan.full_path), str(new_path))
+    def approve_plans(
+        self,
+        plan_ids: list[str],
+        by: By = None,
+    ) -> CanonicalResponse:
+        """Approve submitted plans: move them to pending, set `approved`, and record who did."""
+        errors = []
+        for plan_id in plan_ids:
+            result = self.locate_plan(plan_id)
+            if result is None:
+                errors.append(f"plan {plan_id}: not found")
+                continue
+            state, plan = result
+            if state != PlanState.submitted:
+                errors.append(f"plan {plan_id}: is {state}, only a submitted plan can be approved")
+                continue
+            try:
+                self.do_approve_plan(plan, by)
+            except Exception as e:  # noqa: BLE001 -- one plan's failure must not stop the batch
+                errors.append(f"error approving plan {plan_id}: {e}")
+                logger.error(errors[-1])
+        self.refresh()
+        return CanonicalResponse(errors=errors) if errors else CanonicalResponse_Ok
 
-    def do_execute_plan(self, plan: Plan) -> CanonicalResponse:
+    def do_revive_plan(self, plan: Plan, by: str | None = None):
+        self._move_plan(plan, self.pending_folder, "revived", self._by(by))
+
+    def do_delete_plan(self, plan: Plan, by: str | None = None):
+        self._move_plan(plan, self.deleted_folder, "deleted", self._by(by))
+
+    def do_execute_plan(self, plan: Plan, by: str | None = None) -> CanonicalResponse:
+        # `by` is not recorded here: the execution writes its own events, starting with `executing`.
         assert plan is not None and plan.full_path is not None
         new_path = self.in_progress_folder.folder_path / plan.full_path.name
 
@@ -412,6 +451,38 @@ class Planner:
             )
         except Exception as e:  # noqa: BLE001 -- API endpoint: any failure must come back as an envelope, not a 500
             return CanonicalResponse(errors=[f"{function_name()}: {e}"])
+
+    async def resolve_name(
+        self, name: Annotated[str, Query(min_length=1, description="An object name, e.g. M101")]
+    ) -> CanonicalResponse:
+        """Coordinates (J2000, decimal) and, if the catalogue has one, the V magnitude of `name`.
+
+        Informational: for filling a plan's target; nothing is stored."""
+        try:
+            found = await asyncio.to_thread(resolve_object_name, name)
+        except ObjectNameError as e:
+            return CanonicalResponse(errors=[str(e)])
+        from astropy import units as u
+        from astropy.coordinates import SkyCoord, get_constellation
+
+        constellation = get_constellation(
+            SkyCoord(ra=found.ra_j2000_hours * u.hourangle, dec=found.dec_j2000_degs * u.deg, frame="icrs")
+        )
+        return CanonicalResponse(
+            value={
+                "name": found.name,
+                "constellation": constellation,
+                "object_type": describe_object_type(found.object_type),
+                "spectral_type": found.spectral_type,
+                "redshift": found.redshift,
+                "radial_velocity": found.radial_velocity,
+                "canonical_name": found.canonical_name,
+                "ra_hours": found.ra_j2000_hours,
+                "dec_degrees": found.dec_j2000_degs,
+                "magnitude": found.magnitude,
+                "resolver": found.database or found.resolver,
+            }
+        )
 
     def submit_plan(self, plan: Annotated[dict, Body()]) -> CanonicalResponse:
         """Store a plan in `submitted/`. A plan without a spectrograph is valid (7.1): a
@@ -474,6 +545,7 @@ class Planner:
         plans_base = Const.BASE_CONTROL_PATH + "/plans"
         router.add_api_route(plans_base + "/get", tags=[tag], endpoint=self.get_plans, methods=["GET"])
         router.add_api_route(plans_base + "/new", tags=[tag], endpoint=self.get_new_plan, methods=["GET"])
+        router.add_api_route(plans_base + "/resolve", tags=[tag], endpoint=self.resolve_name, methods=["GET"])
         router.add_api_route(
             plans_base + "/submit",
             tags=[tag],
@@ -486,6 +558,7 @@ class Planner:
             endpoint=self.transition_to_postponed,
             methods=["POST"],
         )
+        router.add_api_route(plans_base + "/approve", tags=[tag], endpoint=self.approve_plans, methods=["POST"])
         router.add_api_route(
             plans_base + "/revive",
             tags=[tag],
