@@ -56,6 +56,24 @@ PLAN_PATH_PATTERN: str = f"*/{Const.PlanFileNamePattern}"
 By = Annotated[str | None, Query(description="Who is acting, as the GUI knows them.")]
 
 
+def _annotate_products(plans: list[Plan]) -> list[Plan]:
+    """Set each plan's derived ``has_products`` / ``executions`` from its products tree on the share
+    (``plans/products/PLAN_<ulid>/``), so the GUI can gate the products link without a per-plan probe.
+    Cheap (one stat + one listing per plan) and never raises -- products info is best-effort."""
+    base = Path(PathMaker.make_plan_products_folder())
+    for plan in plans:
+        execs = 0
+        try:
+            plan_dir = base / f"PLAN_{plan.ulid}"
+            if plan_dir.is_dir():
+                execs = sum(1 for child in plan_dir.iterdir() if child.is_dir())
+        except OSError:
+            execs = 0
+        plan.executions = execs
+        plan.has_products = execs > 0
+    return plans
+
+
 class PlansFolder:
     """
     Manages plan files in a given folder.
@@ -310,19 +328,22 @@ class Planner:
             for plan_folder in self.plan_folders:
                 matching_plans = [p for p in plan_folder.plans if p.ulid == ulid]
                 if len(matching_plans) == 1:
-                    return CanonicalResponse(value=matching_plans[0])
+                    return CanonicalResponse(value=_annotate_products(matching_plans)[0])
             return CanonicalResponse(errors=[f"no matching plan for {ulid=}"])
 
         if state is not None:
             plan_folder = folder_map.get(state)
             if plan_folder is None:
                 return CanonicalResponse(errors=[f"unknown PlanState '{state}'"])
-            return CanonicalResponse(value=plan_folder.plans)
+            return CanonicalResponse(value=_annotate_products(plan_folder.plans))
 
         try:
             scraping_results = _load_scraping_results()
         except Exception:  # noqa: BLE001 -- scraping results are optional context, never load-bearing
             scraping_results = None
+
+        for folder in self.plan_folders:  # derive has_products/executions for every plan in the response
+            _annotate_products(folder.plans)
 
         try:
             return CanonicalResponse(
