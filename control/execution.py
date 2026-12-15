@@ -626,7 +626,10 @@ class PlanExecution:
             return "failed"
         self.spec_started = True
         self.event("exposing", [str(self.plan.spec.instrument)])
-        series = (self.plan.spec.requested_exposure_duration or 0) * (self.plan.spec.requested_number_of_exposures or 1)
+        # Total exposure time over ALL series (science and calibration), so a multi-series
+        # plan's deadline is not truncated to the first series. `spec_margin_seconds` absorbs
+        # the per-series grating/lamp moves; make it per-series if that proves too tight.
+        series = self.plan.spec.total_duration or 0
         deadline = time.monotonic() + series + self.timing.spec_margin_seconds
         unreachable_since: dict[str, float] = {}
         while not self.cancelled.is_set():
