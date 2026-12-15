@@ -53,7 +53,8 @@ def test_the_full_example_with_everything_uncommented_is_valid():
     plan = Plan(**doc)
 
     assert plan.spec.requested_exposure_duration == 1800.0
-    assert plan.spec.settings.disperser == "Halpha"
+    # Old-shape `[spec.settings] disperser = "Halpha"` migrates into a one-item science series.
+    assert plan.spec.settings.series[0].disperser == "Halpha"
     assert plan.constraints.time_window.end_after_nights == 7
     assert set(doc) - {"events"} <= set(Plan.model_fields), "every field it shows is the model's"
 
