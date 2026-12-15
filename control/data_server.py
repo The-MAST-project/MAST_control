@@ -51,8 +51,7 @@ def _product_kind(name: str) -> str:
 
 
 def _file(name: str, subpath: str, *, exists: bool, size: int | None, url: str | None) -> dict:
-    return {"name": name, "subpath": subpath, "kind": _product_kind(name),
-            "bytes": size, "exists": exists, "url": url}
+    return {"name": name, "subpath": subpath, "kind": _product_kind(name), "bytes": size, "exists": exists, "url": url}
 
 
 def _share_url(target, share, *, proxied: bool, controller_ipaddr: str) -> str | None:
