@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import shutil
 from collections.abc import Callable
 from enum import StrEnum
@@ -131,6 +132,7 @@ class PlansFolder:
 
 class PlanState(StrEnum):
     submitted = "submitted"
+    manual = "manual"  # operator-run plans: auto-approved, never scheduled, stay here when executed
     pending = "pending"
     in_progress = "in-progress"
     failed = "failed"
@@ -144,6 +146,7 @@ class PlanState(StrEnum):
 class PlansResponse(BaseModel):
     maintaining_controller: str
     submitted: list[Plan] = []
+    manual: list[Plan] = []
     in_progress: list[Plan] = []
     completed: list[Plan] = []
     pending: list[Plan] = []
@@ -157,6 +160,8 @@ class PlansResponse(BaseModel):
 
 class NewPlanTemplate(BaseModel):
     ulid: str
+    name: str | None = None
+    execution: str = "scheduled"
     owner: str | None = None
     merit: int = 1
     timeout_to_guiding: float = DEFAULT_TIMEOUT_TO_GUIDING
@@ -197,6 +202,7 @@ class Planner:
             return PlansFolder(folder_name=name)
 
         self.submitted_folder = _make_folder("submitted")
+        self.manual_folder = _make_folder("manual")
         self.pending_folder = _make_folder("pending")
         self.expired_folder = _make_folder("expired")
         self.failed_folder = _make_folder("failed")
@@ -208,6 +214,7 @@ class Planner:
 
         self.plan_folders = [
             self.submitted_folder,
+            self.manual_folder,
             self.pending_folder,
             self.expired_folder,
             self.failed_folder,
@@ -229,6 +236,12 @@ class Planner:
             # submitted -> pending is `approve_plans`, which records who approved: not a transition
             # that can be asked for without saying by whom.
             PlanState.submitted: [],
+            # A manual plan is run in place (a copy of the run lands in completed/failed) and may
+            # be removed; it is never scheduled and never revived.
+            PlanState.manual: [
+                (PlanState.in_progress, self.do_execute_manual_plan),
+                (PlanState.deleted, self.do_delete_plan),
+            ],
             PlanState.pending: [
                 (PlanState.in_progress, self.do_execute_plan),
                 (PlanState.postponed, self.do_postpone_plan),
@@ -258,25 +271,31 @@ class Planner:
 
         self.lock = Lock()
 
-    def transition_to_postponed(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.postponed, by)
+    def transition_to_postponed(
+        self, plan_ids: list[str], by: By = None, state: PlanState | None = None
+    ) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.postponed, by, from_state=state)
 
-    def transition_to_pending(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.pending, by)
+    def transition_to_pending(self, plan_ids: list[str], by: By = None, state: PlanState | None = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.pending, by, from_state=state)
 
-    def transition_to_deleted(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.deleted, by)
+    def transition_to_deleted(self, plan_ids: list[str], by: By = None, state: PlanState | None = None) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.deleted, by, from_state=state)
 
-    async def transition_to_in_progress(self, plan_ids: list[str], by: By = None) -> CanonicalResponse:
-        return self.transition_plans(plan_ids, PlanState.in_progress, by)
+    async def transition_to_in_progress(
+        self, plan_ids: list[str], by: By = None, state: PlanState | None = None
+    ) -> CanonicalResponse:
+        return self.transition_plans(plan_ids, PlanState.in_progress, by, from_state=state)
 
     def transition_to_completed(self, plan_ids: list[str]) -> CanonicalResponse:
         return self.transition_plans(plan_ids, PlanState.completed)
 
-    def transition_plans(self, plan_ids: list[str], target_state: PlanState, by: str | None = None) -> CanonicalResponse:
+    def transition_plans(
+        self, plan_ids: list[str], target_state: PlanState, by: str | None = None, from_state: PlanState | None = None
+    ) -> CanonicalResponse:
         errors = []
         for plan_id in plan_ids:
-            result = self.locate_plan(plan_id)
+            result = self.locate_plan(plan_id, from_state)
             if result is None:
                 continue
 
@@ -350,6 +369,7 @@ class Planner:
                 value=PlansResponse(
                     maintaining_controller=self.controller.name,
                     submitted=self.submitted_folder.plans,
+                    manual=self.manual_folder.plans,
                     expired=self.expired_folder.plans,
                     pending=self.pending_folder.plans,
                     failed=self.failed_folder.plans,
@@ -364,9 +384,14 @@ class Planner:
         except Exception as e:  # noqa: BLE001 -- API endpoint: any failure must come back as an envelope, not a 500
             return CanonicalResponse(errors=[f"{function_name()}: error getting plans: {e}"])
 
-    def locate_plan(self, ulid: str) -> tuple[PlanState, Plan] | None:
+    def locate_plan(self, ulid: str, state: PlanState | None = None) -> tuple[PlanState, Plan] | None:
+        """The plan with ``ulid``, and the state (folder) it is in. A manual plan's run copies
+        keep its ULID in completed/failed, so the same ULID can be in several folders -- pass
+        ``state`` to disambiguate (the row's tab); without it the first folder wins."""
         with self.lock:
             for folder in self.plan_folders:
+                if state is not None and folder.folder_name != state.value:
+                    continue
                 matching_plans = [p for p in folder.plans if p.ulid == ulid]
                 if len(matching_plans) > 0:
                     return (PlanState(folder.folder_name), matching_plans[0])
@@ -421,6 +446,9 @@ class Planner:
         return CanonicalResponse(errors=errors) if errors else CanonicalResponse_Ok
 
     def do_revive_plan(self, plan: Plan, by: str | None = None):
+        # A manual plan's completed/failed copy is a run record, not a schedulable plan.
+        if plan.execution == "manual":
+            raise RuntimeError("a manual plan cannot be revived")
         self._move_plan(plan, self.pending_folder, "revived", self._by(by))
 
     def do_delete_plan(self, plan: Plan, by: str | None = None):
@@ -438,6 +466,24 @@ class Planner:
         if response.failed:
             # Not started: back where it came from, so it can be executed later.
             shutil.move(str(new_path), str(plan.full_path))
+            raise RuntimeError("; ".join(response.errors or []))
+        return CanonicalResponse_Ok
+
+    def do_execute_manual_plan(self, plan: Plan, by: str | None = None) -> CanonicalResponse:
+        """Run a manual plan WITHOUT moving it: the manual template stays in `manual/`, a copy
+        runs in `in-progress/`, and the execution moves that copy to `completed/` or `failed/`
+        when it ends. So the same ULID ends up in `manual/` and in its run's outcome folder."""
+        assert plan is not None and plan.full_path is not None
+        new_path = self.in_progress_folder.folder_path / plan.full_path.name
+
+        logger.debug(f"executing manual plan {plan.ulid}, copying {plan.full_path!s} to {new_path!s}")
+        shutil.copy2(str(plan.full_path), str(new_path))
+
+        response = self.controller.start_execution(plan, new_path)
+        if response.failed:
+            # Not started: drop the working copy; the manual template is untouched.
+            with contextlib.suppress(OSError):
+                new_path.unlink()
             raise RuntimeError("; ".join(response.errors or []))
         return CanonicalResponse_Ok
 
@@ -484,6 +530,20 @@ class Planner:
             }
         )
 
+    def get_plan_toml(self, ulid: str, state: PlanState | None = None) -> CanonicalResponse:
+        """The raw TOML text of a plan's file -- for the GUI's "Show file". ``state``
+        disambiguates a manual plan whose run copies share its ULID across folders."""
+        result = self.locate_plan(ulid, state)
+        if result is None:
+            return CanonicalResponse(errors=[f"plan {ulid} not found"])
+        _, plan = result
+        try:
+            assert plan.full_path is not None
+            text = Path(plan.full_path).read_text()
+        except OSError as e:
+            return CanonicalResponse(errors=[f"could not read plan {ulid}: {e}"])
+        return CanonicalResponse(value={"ulid": ulid, "filename": Path(plan.full_path).name, "toml": text})
+
     def submit_plan(self, plan: Annotated[dict, Body()]) -> CanonicalResponse:
         """Store a plan in `submitted/`. A plan without a spectrograph is valid (7.1): a
         person can write the plan control generates. A target named but without both
@@ -493,27 +553,36 @@ class Planner:
         try:
             if not plan.get("ulid"):
                 return CanonicalResponse(errors=["submit_plan: plan must have a ulid"])
+            manual = plan.get("execution") == "manual"
             events = [EventModel(what="submitted")]
+            # A target is optional (a spectrograph-only plan has none). Resolve it only when
+            # there is one, so a target-less plan is not handed an empty target to resolve.
+            target = None
+            if plan.get("target"):
+                try:
+                    target, resolved = resolve_target(dict(plan["target"]))
+                except ObjectNameError as e:
+                    return CanonicalResponse(errors=[f"submit_plan: could not resolve the target's name -- {e}"])
+                except ValueError as e:
+                    return CanonicalResponse(errors=[f"submit_plan: target: {e}"])
+                if resolved is not None:
+                    events.append(resolved)
             try:
-                target, resolved = resolve_target(dict(plan.get("target") or {}))
-            except ObjectNameError as e:
-                return CanonicalResponse(errors=[f"submit_plan: could not resolve the target's name -- {e}"])
-            except ValueError as e:
-                return CanonicalResponse(errors=[f"submit_plan: target: {e}"])
-            if resolved is not None:
-                events.append(resolved)
-            try:
-                validated = Plan(**{**plan, "target": target, "events": events})
+                # Manual plans are approved on submission -- they are run on demand, not scheduled.
+                validated = Plan(
+                    **{**plan, "target": target, "events": events, "approved": manual or plan.get("approved", False)}
+                )
             except ValidationError as e:
                 return CanonicalResponse(
                     errors=[f"submit_plan: {'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()]
                 )
 
-            file_path = self.submitted_folder.folder_path / f"PLAN_{validated.ulid}.toml"
+            folder = self.manual_folder if manual else self.submitted_folder
+            file_path = folder.folder_path / f"PLAN_{validated.ulid}.toml"
             with open(file_path, "w") as f:
                 f.write(plan_to_toml(validated))
 
-            self.submitted_folder.refresh()
+            folder.refresh()
             try:
                 _do_scrape()
             except Exception as e:  # noqa: BLE001 -- scraping must not fail a plan that already saved
@@ -545,6 +614,7 @@ class Planner:
         plans_base = Const.BASE_CONTROL_PATH + "/plans"
         router.add_api_route(plans_base + "/get", tags=[tag], endpoint=self.get_plans, methods=["GET"])
         router.add_api_route(plans_base + "/new", tags=[tag], endpoint=self.get_new_plan, methods=["GET"])
+        router.add_api_route(plans_base + "/toml/{ulid}", tags=[tag], endpoint=self.get_plan_toml, methods=["GET"])
         router.add_api_route(plans_base + "/resolve", tags=[tag], endpoint=self.resolve_name, methods=["GET"])
         router.add_api_route(
             plans_base + "/submit",
