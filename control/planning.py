@@ -76,20 +76,12 @@ def _annotate_products(plans: list[Plan]) -> list[Plan]:
 
 
 def _share_display_path(full_path) -> str:
-    """A plan file's path as it appears on the operational share, e.g.
-    ``mast-ns-control/mast-share/MAST/plans/manual/PLAN_<ulid>.toml`` -- the controller host,
-    then the share, then the file's path within it."""
+    """A plan file's location as ``<host>:<absolute path>``, e.g.
+    ``mast-ns-control:/Storage/mast-share/MAST/plans/manual/PLAN_<ulid>.toml``."""
     import socket
 
-    from common.filer import Filer
-
-    p = Path(full_path)
-    try:
-        rel = p.relative_to(Path(Filer().share_root)).as_posix()
-    except Exception:  # noqa: BLE001 -- display-only; fall back to the bare name
-        rel = p.name
     host = socket.gethostname().split(".")[0]
-    return f"{host}/mast-share/MAST/{rel}"
+    return f"{host}:{Path(full_path).as_posix()}"
 
 
 class PlansFolder:
