@@ -217,10 +217,13 @@ class PlanExecution:
 
     @property
     def with_guiding(self) -> bool:
-        """Whether units hand over to guiding after acquiring. `target.with_guiding`, True unless the plan says not."""
-        return bool(self.plan.target.with_guiding)
+        """Whether units hand over to guiding after acquiring (`target.with_guiding`, True
+        unless the plan says not). False for a target-less (spectrograph-only) plan."""
+        return bool(self.plan.target and self.plan.target.with_guiding)
 
     def run(self) -> Outcome:
+        if self.plan.target is None:  # spectrograph-only: no acquisition stage at all
+            return self._run_spectrograph_only()
         try:
             names = resolve_units(self.plan, self.sites, self.local_site)
         except ValueError as e:
@@ -267,6 +270,38 @@ class PlanExecution:
             self._stop.set()
             with self._changed:
                 self._changed.notify_all()
+        return self._terminate(verdict, self._summary())
+
+    def _run_spectrograph_only(self) -> Outcome:
+        """A target-less plan: no units, no acquisition -- just the spectrograph (typically a
+        manual calibration run). The quorum/guiding machinery is skipped entirely; the
+        spectrograph phase drives the series and the plan ends on its outcome."""
+        if not self._has_spectrograph():
+            return self._terminate("failed", ["spectrograph-only plan, but no spectrograph is available"])
+        try:
+            self.products = PlanProducts.start(str(self.plan.ulid), base=self._products_base)
+            where = self.products.root
+        except OSError as e:
+            where = f"not created ({e})"
+            logger.error(f"plan {self.plan.ulid}: products folder {where}")
+        self.event("executing", [f"products: {where}", "spectrograph only (no target)"])
+
+        held = self._spectrograph_phase()
+        if held is not None:
+            verdict: Outcome = held
+        elif self.cancelled.is_set():
+            verdict = "aborted"
+        else:
+            verdict = "completed"
+
+        if verdict == "failed" or (verdict == "completed" and not self.cancelled.is_set()):
+            # No units to end; this ends the spectrograph if it is somehow still at it.
+            self._end_everywhere("plan failed" if verdict == "failed" else "plan completed")
+        if self.cancelled.is_set():
+            self._abort_done.wait(60)
+        self._stop.set()
+        with self._changed:
+            self._changed.notify_all()
         return self._terminate(verdict, self._summary())
 
     def _await_verdict(self) -> Outcome:
@@ -637,7 +672,7 @@ class PlanExecution:
                 break
             if self.cancelled.is_set():
                 return None
-            if not self._quorum_holds(unreachable_since):
+            if self.units and not self._quorum_holds(unreachable_since):  # no units => spectrograph-only, no quorum
                 return "failed"
             status = _get(self._call(spec.get("status")), "value")
             if status is not None and _get(status, "plan_id") != self.plan.ulid:

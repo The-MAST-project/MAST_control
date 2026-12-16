@@ -527,6 +527,39 @@ class TestTheQuorumHolds:
         assert execution.units["mast01"].state is UnitRunState.FAILED
 
 
+class TestSpectrographOnly:
+    """A target-less plan runs only the spectrograph: no units, no acquisition stage."""
+
+    @pytest.fixture(autouse=True)
+    def initiator(self, monkeypatch):
+        from common.models.assignments import Initiator
+
+        monkeypatch.setattr(
+            Initiator,
+            "local_machine",
+            classmethod(lambda cls: cls.model_construct(hostname="ctl", fqdn="ctl.x", ipaddr=None)),
+        )
+
+    def test_runs_the_spectrograph_without_units(self, site, plans):
+        spec = FakeSpec()
+        execution = make(
+            plans,
+            site,
+            {},
+            spec_api=lambda: spec,
+            target=None,
+            requested_units=[],
+            quorum=1,
+            spec={"instrument": "highspec", "requested_exposure_duration": 60},
+        )
+        assert run(execution) == "completed"
+        assert execution.units == {}, "a target-less plan has no units"
+        assert spec.puts == ["execute_assignment"]
+        assert "exposing" in what(execution)
+        details = " ".join(d for _, ds in events(execution) for d in ds)
+        assert "spectrograph only (no target)" in details
+
+
 class TestTheSpectrographsWord:
     """A science plan ends when the spectrograph says it is done -- its notification, through
     the controller -- then control aborts the plan's units (6.6)."""
