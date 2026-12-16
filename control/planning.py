@@ -75,6 +75,23 @@ def _annotate_products(plans: list[Plan]) -> list[Plan]:
     return plans
 
 
+def _share_display_path(full_path) -> str:
+    """A plan file's path as it appears on the operational share, e.g.
+    ``mast-ns-control/mast-share/MAST/plans/manual/PLAN_<ulid>.toml`` -- the controller host,
+    then the share, then the file's path within it."""
+    import socket
+
+    from common.filer import Filer
+
+    p = Path(full_path)
+    try:
+        rel = p.relative_to(Path(Filer().share_root)).as_posix()
+    except Exception:  # noqa: BLE001 -- display-only; fall back to the bare name
+        rel = p.name
+    host = socket.gethostname().split(".")[0]
+    return f"{host}/mast-share/MAST/{rel}"
+
+
 class PlansFolder:
     """
     Manages plan files in a given folder.
@@ -542,7 +559,14 @@ class Planner:
             text = Path(plan.full_path).read_text()
         except OSError as e:
             return CanonicalResponse(errors=[f"could not read plan {ulid}: {e}"])
-        return CanonicalResponse(value={"ulid": ulid, "filename": Path(plan.full_path).name, "toml": text})
+        return CanonicalResponse(
+            value={
+                "ulid": ulid,
+                "filename": Path(plan.full_path).name,
+                "share_path": _share_display_path(plan.full_path),
+                "toml": text,
+            }
+        )
 
     def submit_plan(self, plan: Annotated[dict, Body()]) -> CanonicalResponse:
         """Store a plan in `submitted/`. A plan without a spectrograph is valid (7.1): a
