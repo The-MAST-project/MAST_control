@@ -15,7 +15,7 @@ from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.config import Config
 from common.const import Const
 from common.mast_logging import get_logger
-from common.models.constraints import ConstraintsModel, RepeatsModel
+from common.models.constraints import ConstraintsModel
 from common.models.events import EventModel
 from common.models.plan_scraping import ScrapingResults
 from common.models.plans import DEFAULT_TIMEOUT_TO_GUIDING, Plan, plan_to_toml
@@ -179,9 +179,9 @@ class NewPlanTemplate(BaseModel):
             "requested_exposure_duration": None,
             "requested_number_of_exposures": 1,
             "max_exposure_duration": None,
-            "repeats": RepeatsModel().model_dump(),
         }
     )
+    # `repeats` (reschedule) moved to the scheduling constraints; ConstraintsModel carries its default.
     constraints: dict = Field(default_factory=lambda: ConstraintsModel().model_dump())
     filter_options: list[str] = []
 
