@@ -1450,6 +1450,31 @@ class Controller(Activities):
             return CanonicalResponse(errors=[f"could not save the configuration for unit '{unit_name}': {ex}"])
         return CanonicalResponse_Ok
 
+    def endpoint_config_set_in_maintenance(self, site_name: str, unit_name: str, in_maintenance: bool) -> CanonicalResponse:
+        """Put a unit in or out of maintenance (the unit's own `in_maintenance` flag).
+
+        One targeted write of that one field, through `Config.set_in_maintenance`, which is the
+        flag's only writer: `set_unit` does not touch it, so this cannot be undone by a
+        configuration form that was open before it. The unit must belong to the named site, and
+        the site to this controller. It does not start or stop the unit: a unit put in maintenance
+        while running keeps running until told otherwise (`startup` and `shutdown` refuse a unit
+        in maintenance, and the supervisor's verb does the stopping).
+
+        Every failure comes back in the envelope, like `set_unit`'s: a 500 is not a shape the GUI reads.
+        """
+        site = next((s for s in self.managed_sites() if s.name == site_name), None)
+        if site is None:
+            return CanonicalResponse(errors=[f"site '{site_name}' is not managed by this controller"])
+        if unit_name not in site.unit_ids:
+            return CanonicalResponse(errors=[f"unit '{unit_name}' does not belong to site '{site_name}'"])
+        try:
+            Config().set_in_maintenance(unit_name, in_maintenance)
+        except (ConfigError, ValueError) as ex:
+            logger.error(f"{function_name()}: could not change maintenance of unit '{unit_name}': {ex}")
+            return CanonicalResponse(errors=[f"could not change maintenance of unit '{unit_name}': {ex}"])
+        logger.info(f"unit '{unit_name}' {'is now' if in_maintenance else 'is no longer'} in maintenance")
+        return CanonicalResponse(value={"unit": unit_name, "in_maintenance": in_maintenance})
+
     def endpoint_config_get_thar_filters(self) -> CanonicalResponse:
         return CanonicalResponse(value=Config().get_thar_filters())
 
@@ -1545,6 +1570,12 @@ class Controller(Activities):
             base_path + "/config/set_unit/{site_name}/{unit_name}",
             tags=[tag],
             endpoint=self.endpoint_config_set_unit,
+        )
+        router.add_api_route(
+            base_path + "/config/set_in_maintenance/{site_name}/{unit_name}",
+            tags=[tag],
+            endpoint=self.endpoint_config_set_in_maintenance,
+            methods=["PUT"],
         )
         router.add_api_route(
             base_path + "/config/get_thar_filters",
