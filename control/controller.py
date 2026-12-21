@@ -1570,6 +1570,9 @@ class Controller(Activities):
             base_path + "/config/set_unit/{site_name}/{unit_name}",
             tags=[tag],
             endpoint=self.endpoint_config_set_unit,
+            # A save, with the configuration in the body. Registered without `methods` it was a GET,
+            # and the GUI's PUT got a 405 before reaching `set_unit` (MAST_common#143, C2).
+            methods=["PUT"],
         )
         router.add_api_route(
             base_path + "/config/set_in_maintenance/{site_name}/{unit_name}",
