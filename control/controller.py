@@ -11,7 +11,7 @@ from threading import Event, Lock, Thread
 from typing import Annotated, Any, Literal
 
 import httpx
-from fastapi import APIRouter, Query, WebSocket
+from fastapi import APIRouter, Body, Query, WebSocket
 from pydantic import BaseModel, Field, ValidationError
 
 from common.activities import Activities, ControllerActivities, UnitActivities
@@ -1427,27 +1427,30 @@ class Controller(Activities):
     def endpoint_config_sites(self) -> CanonicalResponse:
         return CanonicalResponse(value=Config().get_sites())
 
-    def endpoint_config_set_unit(self, site_name: str, unit_name: str, unit_conf: UnitConfig) -> CanonicalResponse:
-        """Save a unit's configuration, and say so in the envelope either way.
+    def endpoint_config_patch_unit(
+        self, site_name: str, unit_name: str, patch: Annotated[dict[str, Any], Body()]
+    ) -> CanonicalResponse:
+        """Change the named fields of a unit's configuration, and say so in the envelope either way.
 
-        `set_unit` raises now. It used to log a failed write and return, so this endpoint
-        answered `ok` to a caller whose configuration had been lost -- which is the bug
-        MAST_common#96 fixed on its side. Left unhandled here, the exception escapes into
-        FastAPI and becomes a 500 carrying its own error body: the write is correctly
-        reported as failed, but not in a shape any client of this API can read. The GUI
-        parses CanonicalResponse and nothing else.
+        The body is a patch, not a configuration: `{"focuser": {"known_as_good_position": 90}}`.
+        It is applied to the unit as it is when the request arrives (`Config.patch_unit`), so a
+        field the client does not name is never written back to a value the client read earlier.
+        This route used to take a whole `UnitConfig`, diffed against control's current copy, which
+        turned every field that changed after the client's read into a revert (MAST_common#143).
 
-        Two raising paths, both worth telling a caller apart from a bug:
-          - ConfigError, when the database is unreachable and the process is running on the
-            boot cache, or when the write itself failed;
-          - ValueError, when the site/unit membership does not check out, which is a bad
-            request rather than a failure to save.
+        `patch_unit` raises, and left unhandled the exception escapes into FastAPI as a 500 with
+        its own error body, which is not a shape any client of this API can read: the GUI parses
+        CanonicalResponse and nothing else. Two kinds are worth telling apart from a bug:
+          - ConfigError: the database is unreachable and the process is on the boot cache, the
+            write failed, or the patch is not acceptable (an unknown or unpatchable field, a value
+            the model rejects);
+          - ValueError: the site/unit membership does not check out -- a bad request.
         """
         try:
-            Config().set_unit(site_name, unit_name, unit_conf)
+            Config().patch_unit(patch, site_name=site_name, unit_name=unit_name)
         except (ConfigError, ValueError) as ex:
-            logger.error(f"{function_name()}: could not save the configuration for unit '{unit_name}': {ex}")
-            return CanonicalResponse(errors=[f"could not save the configuration for unit '{unit_name}': {ex}"])
+            logger.error(f"{function_name()}: could not patch the configuration of unit '{unit_name}': {ex}")
+            return CanonicalResponse(errors=[f"could not patch the configuration of unit '{unit_name}': {ex}"])
         return CanonicalResponse_Ok
 
     def endpoint_config_set_in_maintenance(self, site_name: str, unit_name: str, in_maintenance: bool) -> CanonicalResponse:
@@ -1567,11 +1570,10 @@ class Controller(Activities):
             endpoint=self.endpoint_config_sites,
         )
         router.add_api_route(
-            base_path + "/config/set_unit/{site_name}/{unit_name}",
+            base_path + "/config/patch_unit/{site_name}/{unit_name}",
             tags=[tag],
-            endpoint=self.endpoint_config_set_unit,
-            # A save, with the configuration in the body. Registered without `methods` it was a GET,
-            # and the GUI's PUT got a 405 before reaching `set_unit` (MAST_common#143, C2).
+            endpoint=self.endpoint_config_patch_unit,
+            # A change, with the named fields in the body. Registered without `methods` it is a GET.
             methods=["PUT"],
         )
         router.add_api_route(

@@ -14,7 +14,7 @@ graph TD
     BASE --> CONFIG["/config/..."]
     CONFIG -->|"(site_name: str, unit_name: str)"| CFG_GET_UNIT["/get_unit/{site}/{unit} [GET]"]
     CONFIG -->|"()"| CFG_SITES["/sites [GET]"]
-    CONFIG -->|"(site_name: str, unit_name: str, unit_conf: UnitConfig)"| CFG_SET_UNIT["/set_unit/{site}/{unit} [PUT]"]
+    CONFIG -->|"(site_name: str, unit_name: str, patch: dict)"| CFG_SET_UNIT["/patch_unit/{site}/{unit} [PUT]"]
     CONFIG -->|"()"| CFG_THAR["/get_thar_filters [GET]"]
 
     BASE --> UNIT["/unit/{site}/{unit}/..."]
